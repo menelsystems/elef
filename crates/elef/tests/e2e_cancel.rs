@@ -73,7 +73,7 @@ async fn connect_through_elef(addr: SocketAddr, extra: &[(&str, &str)]) -> tokio
             .expect("connect through elef failed");
     tokio::spawn(async move {
         if let Err(e) = connection.await {
-            eprintln!("connection task error: {e}");
+            tracing::warn!(error = %e, "connection task error");
         }
     });
     client
@@ -329,8 +329,16 @@ async fn read_backend_key_data(raw: &mut RawConn) -> (i32, i32) {
             .await
             .expect("no response during startup");
         if msg.tag == common::tag::BACKEND_KEY_DATA {
-            let pid = i32::from_be_bytes(msg.payload[0..4].try_into().unwrap());
-            let key = i32::from_be_bytes(msg.payload[4..8].try_into().unwrap());
+            let pid = i32::from_be_bytes(
+                msg.payload[0..4]
+                    .try_into()
+                    .expect("BackendKeyData pid field should be exactly 4 bytes"),
+            );
+            let key = i32::from_be_bytes(
+                msg.payload[4..8]
+                    .try_into()
+                    .expect("BackendKeyData key field should be exactly 4 bytes"),
+            );
             fabricated = Some((pid, key));
         }
         if msg.tag == common::tag::READY_FOR_QUERY {

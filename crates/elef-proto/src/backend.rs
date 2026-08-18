@@ -214,7 +214,7 @@ pub enum TxnStatus {
 }
 
 impl TxnStatus {
-    fn from_byte(b: u8) -> Result<Self, ProtoError> {
+    const fn from_byte(b: u8) -> Result<Self, ProtoError> {
         match b {
             b'I' => Ok(Self::Idle),
             b'T' => Ok(Self::InTransaction),
@@ -223,7 +223,7 @@ impl TxnStatus {
         }
     }
 
-    fn to_byte(self) -> u8 {
+    const fn to_byte(self) -> u8 {
         match self {
             Self::Idle => b'I',
             Self::InTransaction => b'T',
@@ -629,11 +629,8 @@ mod tests {
     #[test]
     fn authentication_ok_roundtrip() {
         let msg = Authentication::Ok;
-        let wire = msg.encode();
-        let frame = Decoder::default()
-            .decode(&mut wire.clone())
-            .unwrap()
-            .unwrap();
+        let mut wire = msg.encode();
+        let frame = Decoder::default().decode(&mut wire).unwrap().unwrap();
         assert_eq!(frame.tag, b'R');
         assert_eq!(Authentication::parse(frame.payload).unwrap(), msg);
     }
@@ -659,11 +656,8 @@ mod tests {
         let msg = Authentication::Sasl {
             mechanisms: vec!["SCRAM-SHA-256".into(), "SCRAM-SHA-256-PLUS".into()],
         };
-        let wire = msg.encode();
-        let frame = Decoder::default()
-            .decode(&mut wire.clone())
-            .unwrap()
-            .unwrap();
+        let mut wire = msg.encode();
+        let frame = Decoder::default().decode(&mut wire).unwrap().unwrap();
         assert_eq!(Authentication::parse(frame.payload).unwrap(), msg);
     }
 
@@ -672,21 +666,15 @@ mod tests {
         let cont = Authentication::SaslContinue {
             data: Bytes::from_static(b"r=abc,s=def,i=4096"),
         };
-        let wire = cont.encode();
-        let frame = Decoder::default()
-            .decode(&mut wire.clone())
-            .unwrap()
-            .unwrap();
+        let mut wire = cont.encode();
+        let frame = Decoder::default().decode(&mut wire).unwrap().unwrap();
         assert_eq!(Authentication::parse(frame.payload).unwrap(), cont);
 
         let fin = Authentication::SaslFinal {
             data: Bytes::from_static(b"v=signature"),
         };
-        let wire = fin.encode();
-        let frame = Decoder::default()
-            .decode(&mut wire.clone())
-            .unwrap()
-            .unwrap();
+        let mut wire = fin.encode();
+        let frame = Decoder::default().decode(&mut wire).unwrap().unwrap();
         assert_eq!(Authentication::parse(frame.payload).unwrap(), fin);
     }
 
@@ -714,11 +702,8 @@ mod tests {
             name: "client_encoding".into(),
             value: "UTF8".into(),
         };
-        let wire = msg.encode();
-        let frame = Decoder::default()
-            .decode(&mut wire.clone())
-            .unwrap()
-            .unwrap();
+        let mut wire = msg.encode();
+        let frame = Decoder::default().decode(&mut wire).unwrap().unwrap();
         assert_eq!(ParameterStatus::parse(frame.payload).unwrap(), msg);
     }
 
@@ -758,11 +743,8 @@ mod tests {
     #[test]
     fn error_response_minimal_roundtrip() {
         let fields = ErrorFields::minimal("FATAL", "28000", "invalid authorization");
-        let wire = encode_error_response(&fields);
-        let frame = Decoder::default()
-            .decode(&mut wire.clone())
-            .unwrap()
-            .unwrap();
+        let mut wire = encode_error_response(&fields);
+        let frame = Decoder::default().decode(&mut wire).unwrap().unwrap();
         assert_eq!(frame.tag, b'E');
         let reparsed = parse_error_response(frame.payload).unwrap();
         assert_eq!(reparsed.severity(), Some("FATAL"));
@@ -773,11 +755,8 @@ mod tests {
     #[test]
     fn notice_response_roundtrip() {
         let fields = ErrorFields::minimal("NOTICE", "00000", "hello");
-        let wire = encode_notice_response(&fields);
-        let frame = Decoder::default()
-            .decode(&mut wire.clone())
-            .unwrap()
-            .unwrap();
+        let mut wire = encode_notice_response(&fields);
+        let frame = Decoder::default().decode(&mut wire).unwrap().unwrap();
         assert_eq!(frame.tag, b'N');
         assert_eq!(parse_notice_response(frame.payload).unwrap(), fields);
     }
@@ -787,11 +766,8 @@ mod tests {
         let msg = CommandComplete {
             tag: "SELECT 3".into(),
         };
-        let wire = msg.encode();
-        let frame = Decoder::default()
-            .decode(&mut wire.clone())
-            .unwrap()
-            .unwrap();
+        let mut wire = msg.encode();
+        let frame = Decoder::default().decode(&mut wire).unwrap().unwrap();
         assert_eq!(CommandComplete::parse(frame.payload).unwrap(), msg);
     }
 

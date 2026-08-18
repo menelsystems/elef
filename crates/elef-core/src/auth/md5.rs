@@ -22,10 +22,11 @@ pub fn hash_password(username: &str, password: &str) -> String {
     hex_lower(&hasher.finalize())
 }
 
-/// Computes the wire response to `AuthenticationMD5Password`:
-/// `"md5" ++ hex(md5(stored_hex ++ salt))`, where `stored_hex` is the
-/// 32-hex-digit value produced by [`hash_password`] (or carried directly in
-/// a [`crate::config::StoredSecret::Md5`]).
+/// Computes the wire response to `AuthenticationMD5Password`.
+///
+/// The response is `"md5" ++ hex(md5(stored_hex ++ salt))`, where
+/// `stored_hex` is the 32-hex-digit value produced by [`hash_password`] (or
+/// carried directly in a [`crate::config::StoredSecret::Md5`]).
 #[must_use]
 pub fn challenge_response(stored_hex: &str, salt: [u8; 4]) -> String {
     let mut hasher = Md5::new();

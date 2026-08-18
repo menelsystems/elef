@@ -71,7 +71,7 @@ async fn connect_through_elef(addr: SocketAddr, extra: &[(&str, &str)]) -> tokio
             .expect("connect through elef failed");
     tokio::spawn(async move {
         if let Err(e) = connection.await {
-            eprintln!("connection task error: {e}");
+            tracing::warn!(error = %e, "connection task error");
         }
     });
     client
@@ -168,13 +168,13 @@ async fn concurrent_clients_share_one_backend_across_transactions() {
 /// Shared by [`transactions_from_both_clients_share_the_same_backend_pid`].
 async fn backend_pid_in_txn(addr: SocketAddr) -> i32 {
     let client = connect_through_elef(addr, &[]).await;
-    client.simple_query("BEGIN").await.unwrap();
+    client.simple_query("BEGIN").await.expect("BEGIN failed");
     let row = client
         .query_typed_one("SELECT pg_backend_pid()", &[])
         .await
-        .unwrap();
+        .expect("SELECT pg_backend_pid() failed");
     let pid: i32 = row.get(0);
-    client.simple_query("COMMIT").await.unwrap();
+    client.simple_query("COMMIT").await.expect("COMMIT failed");
     pid
 }
 
@@ -208,7 +208,7 @@ async fn assert_own_application_name(addr: SocketAddr, name: &'static str, round
         let row = client
             .query_typed_one("SHOW application_name", &[])
             .await
-            .unwrap();
+            .expect("SHOW application_name failed");
         let observed: String = row.get(0);
         assert_eq!(
             observed, name,

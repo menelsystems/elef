@@ -1,0 +1,14 @@
+# Workspace clippy configuration. Pairs with [workspace.lints.clippy] in
+# Cargo.toml — groups and hard rules live there; thresholds and test
+# exemptions live here.
+
+# unwrap/expect/panic are idiomatic in test code; the restriction lints
+# should bite production code only.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+cognitive-complexity-threshold = 25
+too-many-lines-threshold = 120

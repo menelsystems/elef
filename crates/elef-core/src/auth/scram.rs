@@ -1,7 +1,9 @@
 //! SCRAM-SHA-256 (RFC 5802 / RFC 7677): message construction, parsing, and
-//! the key-derivation math shared by both edges — elef as the verifier
-//! (client edge, `docs/DESIGN.md` § Auth's `AuthVerifier`) and elef as the
-//! client (server edge, `CredentialProvider`, dialing postgres).
+//! the key-derivation math shared by both edges.
+//!
+//! Elef is the verifier on the client edge (`docs/DESIGN.md` § Auth's
+//! `AuthVerifier`) and the client on the server edge (`CredentialProvider`,
+//! dialing postgres).
 //!
 //! **Channel binding:** elef advertises and accepts only the plain
 //! `SCRAM-SHA-256` mechanism, never `-PLUS`. There is no TLS on either edge
@@ -55,9 +57,11 @@ pub enum ScramError {
     UnsupportedChannelBinding,
 }
 
-/// A stored SCRAM-SHA-256 verifier: the pgbouncer/postgres
-/// `SCRAM-SHA-256$<iterations>:<b64 salt>$<b64 storedkey>:<b64 serverkey>`
-/// format, minus the `SCRAM-SHA-256$` prefix
+/// A stored SCRAM-SHA-256 verifier.
+///
+/// The wire format is pgbouncer/postgres's
+/// `SCRAM-SHA-256$<iterations>:<b64 salt>$<b64 storedkey>:<b64 serverkey>`,
+/// minus the `SCRAM-SHA-256$` prefix
 /// ([`crate::config::StoredSecret::ScramSha256`] already strips it).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Verifier {
@@ -219,10 +223,11 @@ pub fn generate_nonce(rng: &mut StdRng) -> String {
     B64.encode(raw)
 }
 
-/// The client's first message: gs2 header + `n=,r=<nonce>`. Elef always
-/// sends an empty SCRAM username (`n=`) — the real username was already
-/// given in the startup packet's `user` parameter, matching libpq's own
-/// behavior of leaving SCRAM identity to the outer protocol.
+/// The client's first message: gs2 header + `n=,r=<nonce>`.
+///
+/// Elef always sends an empty SCRAM username (`n=`) — the real username was
+/// already given in the startup packet's `user` parameter, matching libpq's
+/// own behavior of leaving SCRAM identity to the outer protocol.
 #[must_use]
 pub fn client_first_bare(nonce: &str) -> String {
     format!("n=,r={nonce}")
@@ -354,9 +359,11 @@ pub fn parse_server_first(raw: &str) -> Result<ServerFirst, ScramError> {
 
 /// RFC 5802 §5: the client MUST verify that a server-first-message's
 /// combined nonce starts with the nonce it sent, and abort the exchange
-/// otherwise. Used on the server edge (elef as the SCRAM client) right
-/// after parsing the server's response — pulled out as a pure predicate so
-/// it's testable without standing up a fake postgres connection.
+/// otherwise.
+///
+/// Used on the server edge (elef as the SCRAM client) right after parsing
+/// the server's response — pulled out as a pure predicate so it's testable
+/// without standing up a fake postgres connection.
 #[must_use]
 pub fn nonce_extends_client(combined_nonce: &str, client_nonce: &str) -> bool {
     combined_nonce.starts_with(client_nonce)
@@ -448,9 +455,11 @@ pub fn auth_message(
     format!("{client_first_bare},{server_first_raw},{client_final_without_proof}")
 }
 
-/// The result of computing a client's response to a SCRAM challenge: the
-/// proof to send, and the server signature elef should expect back so it
-/// can confirm the server (postgres) really knows the password too.
+/// The result of computing a client's response to a SCRAM challenge.
+///
+/// Holds the proof to send, and the server signature elef should expect
+/// back so it can confirm the server (postgres) really knows the password
+/// too.
 #[derive(Debug, Clone)]
 pub struct ClientProof {
     /// `p=`: sent in the client-final-message.
@@ -462,8 +471,10 @@ pub struct ClientProof {
 
 /// Computes a client's proof and expected server signature from a
 /// plaintext `password`, the server-first `salt`/`iterations`, and the
-/// full `auth_message`. Used on the server edge, where elef is the SCRAM
-/// client authenticating to postgres.
+/// full `auth_message`.
+///
+/// Used on the server edge, where elef is the SCRAM client authenticating
+/// to postgres.
 #[must_use]
 pub fn compute_client_proof(
     password: &str,

@@ -38,8 +38,10 @@ use std::time::Instant;
 use tokio::sync::Notify;
 
 /// A client session's coarse lifecycle state, updated by `session.rs` at
-/// its natural transitions. Mirrors pgbouncer's `SHOW CLIENTS` `state`
-/// column loosely — see [`ClientState::as_str`] for the exact strings.
+/// its natural transitions.
+///
+/// Mirrors pgbouncer's `SHOW CLIENTS` `state` column loosely — see
+/// [`ClientState::as_str`] for the exact strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientState {
     /// Startup/auth still in progress. Never actually observed in the
@@ -63,12 +65,12 @@ impl ClientState {
     /// The string rendered in the admin console's `SHOW CLIENTS` `state`
     /// column.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            ClientState::Login => "login",
-            ClientState::Idle => "idle",
-            ClientState::Linked => "active",
-            ClientState::Draining => "draining",
+            Self::Login => "login",
+            Self::Idle => "idle",
+            Self::Linked => "active",
+            Self::Draining => "draining",
         }
     }
 }
@@ -102,6 +104,7 @@ pub struct ClientSnapshot {
 }
 
 /// Shared registry of every currently-connected non-admin client session.
+///
 /// Admin console sessions are deliberately never registered here — `SHOW
 /// CLIENTS` lists ordinary clients, and an admin session killing itself via
 /// `KILL` would be a strange (and pgbouncer-inauthentic) thing to support.
@@ -263,10 +266,11 @@ impl Default for SessionDirectory {
     }
 }
 
-/// RAII handle a client session task holds for the life of its connection
-/// (see the module doc's KILL-granularity note for what selecting on
-/// [`Self::killed`] actually buys you at each point in the session
-/// lifecycle). Unconditionally deregisters the entry on drop.
+/// RAII handle a client session task holds for the life of its connection.
+///
+/// Unconditionally deregisters the entry on drop. See the module doc's
+/// KILL-granularity note for what selecting on [`Self::killed`] actually
+/// buys you at each point in the session lifecycle.
 pub struct DirectoryEntry {
     directory: Arc<SessionDirectory>,
     id: u64,
@@ -276,7 +280,7 @@ pub struct DirectoryEntry {
 impl DirectoryEntry {
     /// This session's directory id.
     #[must_use]
-    pub fn id(&self) -> u64 {
+    pub const fn id(&self) -> u64 {
         self.id
     }
 

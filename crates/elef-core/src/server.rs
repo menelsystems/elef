@@ -167,7 +167,7 @@ impl ServerConn<ServerStream> {
     ) -> Result<Self, ServerError> {
         let stream = dial(cfg, connect_timeout, tls).await?;
 
-        let mut conn = ServerConn {
+        let mut conn = Self {
             stream,
             read_buf: BytesMut::new(),
             decoder: Decoder::default(),
@@ -459,9 +459,11 @@ impl ServerConn<ServerStream> {
 
 /// Bundles the two pieces [`ServerConn::link`] needs purely to enforce its
 /// client-facing timeouts — the configured durations and where to count a
-/// firing — into one argument instead of two, keeping `link()` under
-/// clippy's argument-count lint without inventing a name for what would
-/// otherwise be an unrelated-looking pair of references.
+/// firing — into one argument instead of two.
+///
+/// Keeps `link()` under clippy's argument-count lint without inventing a
+/// name for what would otherwise be an unrelated-looking pair of
+/// references.
 #[derive(Clone, Copy)]
 pub struct LinkTimeouts<'a> {
     /// Source of `ELEF_TRANSACTION_TIMEOUT`/`ELEF_IDLE_TRANSACTION_TIMEOUT`/
@@ -473,10 +475,11 @@ pub struct LinkTimeouts<'a> {
 
 /// What [`ServerConn::link`] needs to run the real prepared-statement
 /// protocol (`docs/DESIGN.md` § Prepared statements) rather than the
-/// `ELEF_MAX_PREPARED_STATEMENTS=0` reject path: the shared global cache and
-/// this client's own name→statement map (owned by the session across every
-/// `link()` call for this client's lifetime — see
-/// `crate::session::run_linked_per_transaction`).
+/// `ELEF_MAX_PREPARED_STATEMENTS=0` reject path.
+///
+/// Holds the shared global cache and this client's own name→statement map
+/// (owned by the session across every `link()` call for this client's
+/// lifetime — see `crate::session::run_linked_per_transaction`).
 ///
 /// `cache` is `None` exactly when `ELEF_MAX_PREPARED_STATEMENTS=0` — the
 /// single switch `link()` uses to pick between the two behaviors.
@@ -716,7 +719,7 @@ pub enum LinkOutcome {
 /// Whether a client `Terminate` (or socket close) ended a
 /// [`ServerConn::link`] cleanly or mid-transaction, based on the last
 /// `ReadyForQuery` status observed on this link.
-fn client_gone_outcome(last_status: TxnStatus) -> LinkOutcome {
+const fn client_gone_outcome(last_status: TxnStatus) -> LinkOutcome {
     if matches!(last_status, TxnStatus::Idle) {
         LinkOutcome::ClientGoneIdle
     } else {
@@ -956,7 +959,7 @@ where
                 if tracked.contains(&key) {
                     client_desired.insert(key, ps.value.clone());
                 }
-                params.insert(ps.name.clone(), ps.value.clone());
+                params.insert(ps.name.clone(), ps.value);
             }
             write_frame(client_w, &frame).await?;
             Ok(ServerFrameOutcome::Continue)
@@ -968,21 +971,20 @@ where
             if let Some(Some(_id)) = state.pending_parse.pop_front() {
                 // swallowed: elef's own ensure-parsed injection, already answered
                 // locally at Parse time.
-                Ok(ServerFrameOutcome::Continue)
             } else {
                 write_frame(client_w, &frame).await?;
-                Ok(ServerFrameOutcome::Continue)
             }
+            Ok(ServerFrameOutcome::Continue)
         }
         b'3' if prepared.is_some() => {
             // CloseComplete: same routing as ParseComplete above, via pending_close.
             let state = prepared.expect("checked is_some above");
-            if let Some(CloseMarker::Swallow) = state.pending_close.pop_front() {
-                Ok(ServerFrameOutcome::Continue)
+            if state.pending_close.pop_front() == Some(CloseMarker::Swallow) {
+                // swallowed, same reasoning as ParseComplete above.
             } else {
                 write_frame(client_w, &frame).await?;
-                Ok(ServerFrameOutcome::Continue)
             }
+            Ok(ServerFrameOutcome::Continue)
         }
         b'E' if prepared.is_some() => {
             // Any still-pending injected Parse could not have completed — postgres

@@ -59,7 +59,7 @@ enum SessionError {
     /// console) — routed here before normal `database` validation whenever
     /// the requested database is the virtual `pgbouncer`/`elef` name.
     #[error("admin console session error: {0}")]
-    Admin(#[from] crate::admin::AdminError),
+    Admin(#[from] admin::AdminError),
 }
 
 /// Runs one accepted client connection end-to-end. Never panics; every
@@ -551,7 +551,7 @@ async fn run_linked_per_transaction(
 /// cycle — everything else about the link proceeds normally). Split out of
 /// [`run_linked_per_transaction`] to stay under clippy's function-length
 /// lint.
-fn arm_cancel_target(session: &CancelSession, conn: &crate::server::ServerConn) {
+fn arm_cancel_target(session: &CancelSession, conn: &ServerConn) {
     if let Some(target) = conn.backend_key {
         session.link(target);
     } else {
@@ -821,7 +821,7 @@ async fn validate_and_authenticate(
 /// connection now backing this session.
 async fn link_client(
     stream: &mut ClientStream,
-    conn: &crate::server::ServerConn,
+    conn: &ServerConn,
     fabricated: BackendKeyData,
 ) -> Result<(), SessionError> {
     stream.write_all(&Authentication::Ok.encode()).await?;

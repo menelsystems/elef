@@ -68,7 +68,7 @@ async fn connect_through_elef(addr: SocketAddr) -> tokio_postgres::Client {
         .expect("connect through elef failed");
     tokio::spawn(async move {
         if let Err(e) = connection.await {
-            eprintln!("connection task error: {e}");
+            tracing::warn!(error = %e, "connection task error");
         }
     });
     client

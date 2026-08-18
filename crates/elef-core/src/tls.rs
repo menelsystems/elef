@@ -142,13 +142,13 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 }
 
 /// Installs `rustls`'s process-wide default [`CryptoProvider`] if one isn't
-/// already installed. Safe to call more than once (from tests spinning up
-/// multiple elef instances in one process, for instance) — a second install
-/// attempt is simply ignored rather than treated as an error.
+/// already installed.
+///
+/// Safe to call more than once (from tests spinning up multiple elef
+/// instances in one process, for instance) — a second install attempt is
+/// simply ignored rather than treated as an error.
 pub fn ensure_crypto_provider() {
-    let _ignored = rustls::crypto::CryptoProvider::install_default(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    );
+    let _ignored = CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider());
 }
 
 // ---------------------------------------------------------------------
@@ -216,7 +216,7 @@ pub struct Prefixed<S> {
 }
 
 impl<S> Prefixed<S> {
-    fn new(prefix: BytesMut, inner: S) -> Self {
+    const fn new(prefix: BytesMut, inner: S) -> Self {
         Self { prefix, inner }
     }
 }
@@ -257,17 +257,19 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
 }
 
 /// The concrete transport type inside a `TlsStream` accepted on the
-/// client-accepting edge: the raw `TcpStream`, prefixed with whatever
-/// startup-phase-sniffed bytes belonged to the handshake rather than the
-/// plaintext path. See [`Prefixed`].
+/// client-accepting edge.
+///
+/// The raw `TcpStream`, prefixed with whatever startup-phase-sniffed bytes
+/// belonged to the handshake rather than the plaintext path. See
+/// [`Prefixed`].
 pub type ServerTlsStream = tokio_rustls::server::TlsStream<Prefixed<TcpStream>>;
 
-/// The client-accepting edge's transport: either still plaintext, or
-/// upgraded to TLS via `SSLRequest` or a direct-TLS `ClientHello`
-/// (`docs/DESIGN.md` § Protocol — direct-TLS sniffing), or a unix-domain
-/// socket connection (`ELEF_UNIX_SOCKET_DIR`).
+/// The client-accepting edge's transport.
 ///
-/// An enum rather than full genericity over `session.rs`/`server.rs`'s
+/// Either still plaintext, or upgraded to TLS via `SSLRequest` or a
+/// direct-TLS `ClientHello` (`docs/DESIGN.md` § Protocol — direct-TLS
+/// sniffing), or a unix-domain socket connection (`ELEF_UNIX_SOCKET_DIR`).
+/// It's an enum rather than full genericity over `session.rs`/`server.rs`'s
 /// relay code — the alternative would infect every function signature
 /// between the listener and the relay loop with a transport type
 /// parameter for a distinction that's resolved once, at login time, and
@@ -297,7 +299,7 @@ impl ClientStream {
     /// description for tracing/`SHOW CLIENTS` use it the same way, since a
     /// unix socket has no `SocketAddr` to report.
     #[must_use]
-    pub fn is_unix(&self) -> bool {
+    pub const fn is_unix(&self) -> bool {
         matches!(self, Self::UnixPlain(_))
     }
 
@@ -317,11 +319,7 @@ impl ClientStream {
     /// # Errors
     ///
     /// Returns whatever I/O or handshake error `tokio_rustls` reports.
-    pub async fn upgrade(
-        self,
-        acceptor: &TlsAcceptor,
-        prefix: BytesMut,
-    ) -> io::Result<ClientStream> {
+    pub async fn upgrade(self, acceptor: &TlsAcceptor, prefix: BytesMut) -> io::Result<Self> {
         let Self::Plain(tcp) = self else {
             panic!("ClientStream::upgrade called on a non-TCP or already-upgraded stream");
         };
@@ -596,8 +594,9 @@ fn load_roots(ca: &ServerTlsCa) -> Result<RootCertStore, TlsSetupError> {
     Ok(roots)
 }
 
-/// Everything the postgres-dialing edge needs to negotiate TLS, built once
-/// at startup from `ELEF_SERVER_TLS_*` (`docs/DESIGN.md` § TLS —
+/// Everything the postgres-dialing edge needs to negotiate TLS.
+///
+/// Built once at startup from `ELEF_SERVER_TLS_*` (`docs/DESIGN.md` § TLS —
 /// server-side) and handed to every [`crate::server::ServerConn::connect`]
 /// call. `pool.rs`'s `Actor` holds one `Arc<ServerTlsContext>` for the life
 /// of the process, same as it holds `server_cfg`/`pool_cfg`/`timeouts`.
@@ -637,7 +636,7 @@ impl ServerTlsContext {
         min_protocol: TlsMinProtocol,
     ) -> Result<Self, TlsSetupError> {
         if sslmode == ServerSslMode::Disable {
-            return Ok(ServerTlsContext {
+            return Ok(Self {
                 sslmode,
                 connector: None,
             });
@@ -671,7 +670,7 @@ impl ServerTlsContext {
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth();
 
-        Ok(ServerTlsContext {
+        Ok(Self {
             sslmode,
             connector: Some(Arc::new(TlsConnector::from(Arc::new(client_config)))),
         })
@@ -680,8 +679,8 @@ impl ServerTlsContext {
     /// A context with TLS disabled — used by tests that don't care about
     /// the server edge.
     #[must_use]
-    pub fn disabled() -> Self {
-        ServerTlsContext {
+    pub const fn disabled() -> Self {
+        Self {
             sslmode: ServerSslMode::Disable,
             connector: None,
         }
@@ -690,7 +689,7 @@ impl ServerTlsContext {
     /// Whether `sslmode` demands TLS succeed (a plaintext `'N'` response, or
     /// a failed handshake, is a hard error rather than a fallback).
     #[must_use]
-    pub fn is_required(&self) -> bool {
+    pub const fn is_required(&self) -> bool {
         matches!(
             self.sslmode,
             ServerSslMode::Require | ServerSslMode::VerifyCa | ServerSslMode::VerifyFull
@@ -700,7 +699,7 @@ impl ServerTlsContext {
     /// The connector to hand a TCP stream to once the backend has answered
     /// `SSLRequest` with `'S'`. `None` iff `sslmode == Disable`.
     #[must_use]
-    pub fn connector(&self) -> Option<&Arc<TlsConnector>> {
+    pub const fn connector(&self) -> Option<&Arc<TlsConnector>> {
         self.connector.as_ref()
     }
 }

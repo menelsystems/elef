@@ -30,14 +30,14 @@ pub struct Frame {
 impl Frame {
     /// Constructs a frame from a tag and payload.
     #[must_use]
-    pub fn new(tag: u8, payload: Bytes) -> Self {
+    pub const fn new(tag: u8, payload: Bytes) -> Self {
         Self { tag, payload }
     }
 
     /// The number of bytes this frame occupies on the wire, including the
     /// tag and length field.
     #[must_use]
-    pub fn encoded_len(&self) -> usize {
+    pub const fn encoded_len(&self) -> usize {
         1 + 4 + self.payload.len()
     }
 
@@ -90,17 +90,17 @@ impl Decoder {
     /// (payload + length field itself, not counting the tag byte) exceeds
     /// `max_len`.
     #[must_use]
-    pub fn new(max_len: u32) -> Self {
+    pub const fn new(max_len: u32) -> Self {
         Self { max_len }
     }
 
     /// The configured maximum length-field value.
     #[must_use]
-    pub fn max_len(&self) -> u32 {
+    pub const fn max_len(&self) -> u32 {
         self.max_len
     }
 
-    fn check_len(self, len: i32) -> Result<u32, ProtoError> {
+    const fn check_len(self, len: i32) -> Result<u32, ProtoError> {
         if len < 4 {
             return Err(ProtoError::InvalidLength(len));
         }

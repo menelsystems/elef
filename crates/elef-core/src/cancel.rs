@@ -1,7 +1,8 @@
 //! Cancel handling: elef's fabricated `(pid, key)` registry, local
 //! execution against the real backend, and multi-replica broadcast
-//! forwarding. See `docs/DESIGN.md` § Cancels for the contract this module
-//! implements.
+//! forwarding.
+//!
+//! See `docs/DESIGN.md` § Cancels for the contract this module implements.
 //!
 //! - [`CancelRegistry`] maps a client's fabricated `BackendKeyData` to
 //!   whatever real server `BackendKeyData` it's currently linked to (or
@@ -138,8 +139,9 @@ impl Default for CancelRegistry {
     }
 }
 
-/// RAII handle a client session task holds for the life of its connection:
-/// registers a fresh fabricated key on construction, and unconditionally
+/// RAII handle a client session task holds for the life of its connection.
+///
+/// Registers a fresh fabricated key on construction, and unconditionally
 /// removes that entry from the registry on drop — so the entry never
 /// outlives the session, regardless of which of `session.rs`'s many exit
 /// paths ends it (clean disconnect, timeout, I/O error, panic).
@@ -185,11 +187,13 @@ impl Drop for CancelSession {
 
 /// Everything [`handle_cancel_request`]/[`handle_forwarded_cancel_request`]
 /// need, built once at startup (`crates/elef/src/lib.rs`) and threaded
-/// through every client session. Deliberately its own owned bundle (rather
-/// than borrowing `Config`/the pool's `ServerTlsContext` by reference) so a
-/// cancel handler — spawned via `tokio::spawn` from `session.rs`'s `login()`
-/// and outliving the client connection that triggered it — can hold an
-/// `Arc<CancelRuntime>` with no lifetime tied to the connection at all.
+/// through every client session.
+///
+/// Deliberately its own owned bundle (rather than borrowing `Config`/the
+/// pool's `ServerTlsContext` by reference) so a cancel handler — spawned via
+/// `tokio::spawn` from `session.rs`'s `login()` and outliving the client
+/// connection that triggered it — can hold an `Arc<CancelRuntime>` with no
+/// lifetime tied to the connection at all.
 pub struct CancelRuntime {
     /// The fabricated-key → target map shared with every client session.
     pub registry: Arc<CancelRegistry>,
@@ -217,12 +221,14 @@ pub struct CancelRuntime {
     pub local_addr: SocketAddr,
 }
 
-/// Handles a real `CancelRequest` from a client: executes it locally if
-/// `registry` knows the fabricated `(pid, key)`, otherwise broadcasts it to
-/// every peer named by `ELEF_PEER_DNS` (dropping it in single-replica mode).
-/// Meant to be `tokio::spawn`ed from `session.rs`'s `login()` — the
-/// connection that carried the `CancelRequest` is closed immediately either
-/// way, per protocol, so this runs detached from it.
+/// Handles a real `CancelRequest` from a client.
+///
+/// Executes it locally if `registry` knows the fabricated `(pid, key)`,
+/// otherwise broadcasts it to every peer named by `ELEF_PEER_DNS` (dropping
+/// it in single-replica mode). Meant to be `tokio::spawn`ed from
+/// `session.rs`'s `login()` — the connection that carried the
+/// `CancelRequest` is closed immediately either way, per protocol, so this
+/// runs detached from it.
 pub async fn handle_cancel_request(pid: i32, key: i32, runtime: &CancelRuntime) {
     match runtime.registry.lookup(pid, key) {
         Lookup::Linked(target) => {
@@ -251,6 +257,7 @@ pub async fn handle_cancel_request(pid: i32, key: i32, runtime: &CancelRuntime) 
 
 /// Handles a `ForwardedCancelRequest` from a peer: executes it locally if
 /// `registry` knows the fabricated `(pid, key)`, otherwise drops it.
+///
 /// Deliberately never forwards again — that's what keeps the broadcast
 /// loop-free (`docs/DESIGN.md` § Cancels). Meant to be `tokio::spawn`ed from
 /// `login()` exactly like [`handle_cancel_request`].

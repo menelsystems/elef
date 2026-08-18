@@ -135,11 +135,12 @@ enum PoolMsg {
 }
 
 /// A point-in-time snapshot of the pool actor's accounting, for the admin
-/// console's `SHOW POOLS`/`SHOW SERVERS`/`SHOW LISTS`. Taken synchronously
-/// on the actor's own task (via `PoolMsg::SnapshotStats`) rather than read
-/// from the gauges in [`crate::metrics::Metrics`], so it can never be
-/// momentarily stale between an accounting change and the next
-/// `Actor::sync_gauges` call.
+/// console's `SHOW POOLS`/`SHOW SERVERS`/`SHOW LISTS`.
+///
+/// Taken synchronously on the actor's own task (via
+/// `PoolMsg::SnapshotStats`) rather than read from the gauges in
+/// [`crate::metrics::Metrics`], so it can never be momentarily stale
+/// between an accounting change and the next `Actor::sync_gauges` call.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PoolSnapshot {
     /// Idle connections parked in the pool.
@@ -265,9 +266,10 @@ impl PoolHandle {
     }
 }
 
-/// Spawns the pool actor task and returns a handle to it. `min_pool_size`
-/// connections are dialed immediately in the background. `metrics` is
-/// updated at every accounting transition the actor makes (see
+/// Spawns the pool actor task and returns a handle to it.
+///
+/// `min_pool_size` connections are dialed immediately in the background.
+/// `metrics` is updated at every accounting transition the actor makes (see
 /// `docs/DESIGN.md` § Observability).
 ///
 /// `tls` is the server-edge TLS material (`ELEF_SERVER_TLS_*`), built once

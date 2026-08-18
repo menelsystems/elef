@@ -146,7 +146,7 @@ pub struct SaslResponse {
 /// This never fails — it is provided for symmetry with
 /// [`parse_sasl_initial_response`] and to make the "infallible" case
 /// explicit at call sites.
-pub fn parse_sasl_response(payload: Bytes) -> Result<SaslResponse, ProtoError> {
+pub const fn parse_sasl_response(payload: Bytes) -> Result<SaslResponse, ProtoError> {
     Ok(SaslResponse { data: payload })
 }
 
@@ -304,7 +304,7 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    fn from_byte(b: u8) -> Result<Self, ProtoError> {
+    const fn from_byte(b: u8) -> Result<Self, ProtoError> {
         match b {
             b'S' => Ok(Self::Statement),
             b'P' => Ok(Self::Portal),
@@ -312,7 +312,7 @@ impl ObjectKind {
         }
     }
 
-    fn to_byte(self) -> u8 {
+    const fn to_byte(self) -> u8 {
         match self {
             Self::Statement => b'S',
             Self::Portal => b'P',

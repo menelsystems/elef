@@ -4,6 +4,7 @@
 use std::fmt;
 
 /// A plain string that must never be printed. Used for e.g.
+///
 /// `ELEF_SERVER_PASSWORD`, which elef sends to postgres and therefore holds
 /// as plaintext (unlike [`StoredSecret`], which supports pre-hashed forms).
 #[derive(Clone, PartialEq, Eq)]
@@ -62,24 +63,24 @@ impl StoredSecret {
     #[must_use]
     pub fn parse(raw: &str) -> Self {
         if let Some(rest) = raw.strip_prefix(Self::SCRAM_PREFIX) {
-            return StoredSecret::ScramSha256(rest.to_string());
+            return Self::ScramSha256(rest.to_string());
         }
         if let Some(rest) = raw.strip_prefix("md5")
             && rest.len() == 32
             && rest.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return StoredSecret::Md5(rest.to_string());
+            return Self::Md5(rest.to_string());
         }
-        StoredSecret::Plain(raw.to_string())
+        Self::Plain(raw.to_string())
     }
 }
 
 impl fmt::Debug for StoredSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self {
-            StoredSecret::ScramSha256(_) => "ScramSha256",
-            StoredSecret::Md5(_) => "Md5",
-            StoredSecret::Plain(_) => "Plain",
+            Self::ScramSha256(_) => "ScramSha256",
+            Self::Md5(_) => "Md5",
+            Self::Plain(_) => "Plain",
         };
         write!(f, "StoredSecret::{kind}(<redacted>)")
     }

@@ -50,10 +50,43 @@ tokio-postgres-rustls = "0.13"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+missing_docs = "warn"
+unused_qualifications = "warn"
+unreachable_pub = "warn"
+single_use_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+redundant_lifetimes = "warn"
 
 [workspace.lints.clippy]
+# Lint groups, lowest priority so individual overrides below win.
 pedantic = { level = "warn", priority = -1 }
-# pedantic exceptions must be justified inline with #[allow] + a comment
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+
+# --- curated restriction lints (the group as a whole is intentionally NOT
+# enabled — it contains mutually-contradictory style lints; these are the
+# ones that catch real defects or AI-generated sloppiness) ---
+unwrap_used = "warn"              # tests exempt via clippy.toml
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+print_stdout = "warn"
+print_stderr = "warn"             # startup errors go through a justified allow
+clone_on_ref_ptr = "warn"         # Arc::clone(&x), never x.clone()
+lossy_float_literal = "warn"
+rc_buffer = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+verbose_file_reads = "warn"
+large_include_file = "allow"      # the embedded AWS RDS CA bundle is deliberate
+
+# --- group exceptions, each justified ---
+# pedantic
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+# nursery: known-noisy / false-positive-prone members
+option_if_let_else = "allow"          # frequently less readable than the if-let it replaces
+significant_drop_tightening = "allow" # documented false positives on guard patterns
+redundant_pub_crate = "allow"         # fights unreachable_pub; the rust lint wins
+# cargo
+multiple_crate_versions = "allow"     # transitive-dep duplicates are not actionable here

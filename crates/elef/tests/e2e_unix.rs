@@ -138,7 +138,7 @@ async fn connect_with_retry(conn_str: &str) -> tokio_postgres::Client {
             Ok((client, connection)) => {
                 tokio::spawn(async move {
                     if let Err(e) = connection.await {
-                        eprintln!("connection task error: {e}");
+                        tracing::warn!(error = %e, "connection task error");
                     }
                 });
                 return client;

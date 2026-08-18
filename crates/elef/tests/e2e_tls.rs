@@ -31,12 +31,12 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 mod tempfile_shim {
     use std::path::{Path, PathBuf};
 
-    pub struct NamedTempFile {
+    pub(crate) struct NamedTempFile {
         path: PathBuf,
     }
 
     impl NamedTempFile {
-        pub fn write(name: &str, contents: &[u8]) -> Self {
+        pub(crate) fn write(name: &str, contents: &[u8]) -> Self {
             let mut path = std::env::temp_dir();
             path.push(format!(
                 "elef-e2e-tls-{}-{}-{name}",
@@ -47,7 +47,7 @@ mod tempfile_shim {
             Self { path }
         }
 
-        pub fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.path
         }
     }
@@ -88,7 +88,7 @@ impl TestPki {
             .signed_by(&leaf_key, &ca_cert, &ca_key)
             .expect("sign leaf cert with test CA");
 
-        TestPki {
+        Self {
             ca_cert: ca_cert.pem(),
             leaf_cert: leaf_cert.pem(),
             leaf_key: leaf_key.serialize_pem(),
@@ -189,8 +189,8 @@ async fn client_edge_prefer_tls_select_1() {
     init_tracing();
     let pg = PgContainer::start_trust().await;
     let pki = TestPki::generate(&["localhost", "127.0.0.1"]);
-    let cert_file = tempfile_shim::NamedTempFile::write("cert.pem", pki.leaf_cert.as_bytes());
-    let key_file = tempfile_shim::NamedTempFile::write("key.pem", pki.leaf_key.as_bytes());
+    let cert_file = NamedTempFile::write("cert.pem", pki.leaf_cert.as_bytes());
+    let key_file = NamedTempFile::write("key.pem", pki.leaf_key.as_bytes());
 
     let mut map = base_config_map(&pg);
     map.insert("ELEF_CLIENT_TLS_SSLMODE".to_string(), "prefer".to_string());
@@ -221,8 +221,8 @@ async fn client_edge_require_rejects_plaintext_startup() {
     init_tracing();
     let pg = PgContainer::start_trust().await;
     let pki = TestPki::generate(&["localhost"]);
-    let cert_file = tempfile_shim::NamedTempFile::write("cert.pem", pki.leaf_cert.as_bytes());
-    let key_file = tempfile_shim::NamedTempFile::write("key.pem", pki.leaf_key.as_bytes());
+    let cert_file = NamedTempFile::write("cert.pem", pki.leaf_cert.as_bytes());
+    let key_file = NamedTempFile::write("key.pem", pki.leaf_key.as_bytes());
 
     let mut map = base_config_map(&pg);
     map.insert("ELEF_CLIENT_TLS_SSLMODE".to_string(), "require".to_string());
@@ -326,8 +326,8 @@ async fn client_edge_direct_tls_clienthello_is_accepted() {
     init_tracing();
     let pg = PgContainer::start_trust().await;
     let pki = TestPki::generate(&["localhost"]);
-    let cert_file = tempfile_shim::NamedTempFile::write("cert.pem", pki.leaf_cert.as_bytes());
-    let key_file = tempfile_shim::NamedTempFile::write("key.pem", pki.leaf_key.as_bytes());
+    let cert_file = NamedTempFile::write("cert.pem", pki.leaf_cert.as_bytes());
+    let key_file = NamedTempFile::write("key.pem", pki.leaf_key.as_bytes());
 
     let mut map = base_config_map(&pg);
     map.insert("ELEF_CLIENT_TLS_SSLMODE".to_string(), "prefer".to_string());
@@ -429,7 +429,7 @@ struct PgTlsImage {
 }
 
 impl PgTlsImage {
-    fn new(cert_pem: String, key_pem: String, setup_script: String) -> Self {
+    const fn new(cert_pem: String, key_pem: String, setup_script: String) -> Self {
         Self {
             cert_pem,
             key_pem,

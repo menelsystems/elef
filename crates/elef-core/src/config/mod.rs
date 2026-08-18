@@ -312,7 +312,7 @@ pub struct AdminConfig {
 impl AdminConfig {
     /// Whether the admin console is enabled (both user and password set).
     #[must_use]
-    pub fn enabled(&self) -> bool {
+    pub const fn enabled(&self) -> bool {
         self.user.is_some() && self.password.is_some()
     }
 }
@@ -393,7 +393,7 @@ impl Config {
             None => false,
         };
 
-        let config = Config {
+        let config = Self {
             listen_addr,
             unix_socket_dir,
             so_reuseport,
@@ -500,7 +500,7 @@ impl ServerConfig {
 
         let keepalive = TcpKeepaliveConfig::parse(map)?;
 
-        Ok(ServerConfig {
+        Ok(Self {
             host,
             port: port.unwrap_or(5432),
             dbname,
@@ -527,7 +527,7 @@ impl TcpKeepaliveConfig {
         let keepintvl = get(map, "ELEF_TCP_KEEPINTVL")
             .map(|v| parse_duration("ELEF_TCP_KEEPINTVL", v))
             .transpose()?;
-        Ok(TcpKeepaliveConfig {
+        Ok(Self {
             enabled,
             keepcnt,
             keepidle,
@@ -574,7 +574,7 @@ impl PoolConfig {
         let track_extra_parameters = get(map, "ELEF_TRACK_EXTRA_PARAMETERS")
             .map_or_else(|| vec!["IntervalStyle".to_string()], parse_comma_list);
 
-        Ok(PoolConfig {
+        Ok(Self {
             mode,
             pool_size,
             min_pool_size,
@@ -615,7 +615,7 @@ impl TimeoutConfig {
             }
         }
 
-        Ok(TimeoutConfig {
+        Ok(Self {
             query_timeout: disabled_or_none(map, "ELEF_QUERY_TIMEOUT")?,
             query_wait_timeout: opt_or(map, "ELEF_QUERY_WAIT_TIMEOUT", Duration::from_secs(120))?,
             client_idle_timeout: disabled_or_none(map, "ELEF_CLIENT_IDLE_TIMEOUT")?,
@@ -649,7 +649,7 @@ impl ClientAuthConfig {
         let auth_user = get(map, "ELEF_AUTH_USER").map(str::to_string);
         let auth_password = get(map, "ELEF_AUTH_PASSWORD").map(StoredSecret::parse);
 
-        Ok(ClientAuthConfig {
+        Ok(Self {
             auth_type,
             auth_user,
             auth_password,
@@ -670,7 +670,7 @@ impl TlsClientConfig {
             None => TlsMinProtocol::default(),
         };
 
-        Ok(TlsClientConfig {
+        Ok(Self {
             sslmode,
             key_file,
             cert_file,
@@ -694,7 +694,7 @@ impl TlsServerConfig {
             None => TlsMinProtocol::default(),
         };
 
-        Ok(TlsServerConfig {
+        Ok(Self {
             sslmode,
             ca,
             min_protocol,
@@ -704,7 +704,7 @@ impl TlsServerConfig {
 
 impl AdminConfig {
     fn parse(map: &HashMap<String, String>) -> Self {
-        AdminConfig {
+        Self {
             user: get(map, "ELEF_ADMIN_USER").map(str::to_string),
             password: get(map, "ELEF_ADMIN_PASSWORD").map(|v| RedactedString::from(v.to_string())),
         }
@@ -717,7 +717,7 @@ impl HttpConfig {
             Some(v) => parse_uint::<u16>("ELEF_HTTP_PORT", v)?,
             None => 9127,
         };
-        Ok(HttpConfig { port })
+        Ok(Self { port })
     }
 }
 
@@ -728,7 +728,7 @@ impl CancelConfig {
             Some(v) => parse_duration("ELEF_CANCEL_WAIT_TIMEOUT", v)?,
             None => Duration::from_secs(10),
         };
-        Ok(CancelConfig {
+        Ok(Self {
             peer_dns,
             wait_timeout,
         })
@@ -741,7 +741,7 @@ impl LogConfig {
             Some(v) => parse_enum("ELEF_LOG_FORMAT", v)?,
             None => LogFormat::default(),
         };
-        Ok(LogConfig { format })
+        Ok(Self { format })
     }
 }
 

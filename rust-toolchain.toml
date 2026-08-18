@@ -1,0 +1,6 @@
+# Pin the toolchain so clippy lints identically everywhere — CI once failed
+# on a lint that existed in CI's newer stable but not the local one. Bump
+# deliberately, fixing new lints in the same change.
+[toolchain]
+channel = "1.96.0"
+components = ["rustfmt", "clippy"]

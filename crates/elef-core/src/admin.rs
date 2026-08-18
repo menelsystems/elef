@@ -61,6 +61,7 @@ const ADMIN_DATABASE_NAMES: [&str; 2] = ["pgbouncer", "elef"];
 
 /// Whether `database` (the client's requested startup `database` parameter)
 /// should be routed to the admin console rather than the real backend.
+///
 /// Called by `session.rs` before its normal database-name validation.
 #[must_use]
 pub fn is_admin_database(database: &str) -> bool {
@@ -76,8 +77,10 @@ const WAIT_CLOSE_POLL: Duration = Duration::from_millis(50);
 
 /// Everything an admin console session needs beyond the connection itself,
 /// bundled so [`run`] and `dispatch` don't have to carry five-plus loose
-/// parameters each. Built once per admin session by `session.rs` (which
-/// already owns every field via its own parameters).
+/// parameters each.
+///
+/// Built once per admin session by `session.rs` (which already owns every
+/// field via its own parameters).
 pub struct AdminContext {
     /// The full configuration, rendered (with secrets redacted) by `SHOW
     /// CONFIG` and consulted by `SHOW DATABASES`.
@@ -97,8 +100,9 @@ pub struct AdminContext {
 }
 
 /// Errors that can end an admin console session before a clean
-/// `ErrorResponse`/`ReadyForQuery` could be sent — transport failures only;
-/// every protocol-level rejection (bad command, wrong password, extended
+/// `ErrorResponse`/`ReadyForQuery` could be sent — transport failures only.
+///
+/// Every protocol-level rejection (bad command, wrong password, extended
 /// query protocol) is reported to the client and the loop continues.
 #[derive(Debug, Error)]
 pub enum AdminError {

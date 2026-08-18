@@ -20,9 +20,9 @@ impl FromStr for PoolMode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "session" => Ok(PoolMode::Session),
-            "transaction" => Ok(PoolMode::Transaction),
-            "statement" => Ok(PoolMode::Statement),
+            "session" => Ok(Self::Session),
+            "transaction" => Ok(Self::Transaction),
+            "statement" => Ok(Self::Statement),
             other => Err(format!(
                 "unknown pool mode {other:?} (expected one of: session, transaction, statement)"
             )),
@@ -49,10 +49,10 @@ impl FromStr for ClientSslMode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "disable" => Ok(ClientSslMode::Disable),
-            "allow" => Ok(ClientSslMode::Allow),
-            "prefer" => Ok(ClientSslMode::Prefer),
-            "require" => Ok(ClientSslMode::Require),
+            "disable" => Ok(Self::Disable),
+            "allow" => Ok(Self::Allow),
+            "prefer" => Ok(Self::Prefer),
+            "require" => Ok(Self::Require),
             other => Err(format!(
                 "unknown client TLS sslmode {other:?} (expected one of: disable, allow, prefer, require)"
             )),
@@ -85,12 +85,12 @@ impl FromStr for ServerSslMode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "disable" => Ok(ServerSslMode::Disable),
-            "allow" => Ok(ServerSslMode::Allow),
-            "prefer" => Ok(ServerSslMode::Prefer),
-            "require" => Ok(ServerSslMode::Require),
-            "verify-ca" => Ok(ServerSslMode::VerifyCa),
-            "verify-full" => Ok(ServerSslMode::VerifyFull),
+            "disable" => Ok(Self::Disable),
+            "allow" => Ok(Self::Allow),
+            "prefer" => Ok(Self::Prefer),
+            "require" => Ok(Self::Require),
+            "verify-ca" => Ok(Self::VerifyCa),
+            "verify-full" => Ok(Self::VerifyFull),
             other => Err(format!(
                 "unknown server TLS sslmode {other:?} (expected one of: disable, allow, prefer, require, verify-ca, verify-full)"
             )),
@@ -118,9 +118,9 @@ impl FromStr for ServerTlsCa {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
-            "aws-rds" => ServerTlsCa::AwsRds,
-            "webpki" => ServerTlsCa::Webpki,
-            other => ServerTlsCa::File(PathBuf::from(other)),
+            "aws-rds" => Self::AwsRds,
+            "webpki" => Self::Webpki,
+            other => Self::File(PathBuf::from(other)),
         })
     }
 }
@@ -144,10 +144,10 @@ impl FromStr for AuthType {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "trust" => Ok(AuthType::Trust),
-            "plain" => Ok(AuthType::Plain),
-            "md5" => Ok(AuthType::Md5),
-            "scram-sha-256" => Ok(AuthType::ScramSha256),
+            "trust" => Ok(Self::Trust),
+            "plain" => Ok(Self::Plain),
+            "md5" => Ok(Self::Md5),
+            "scram-sha-256" => Ok(Self::ScramSha256),
             other => Err(format!(
                 "unknown auth type {other:?} (expected one of: trust, plain, md5, scram-sha-256)"
             )),
@@ -170,8 +170,8 @@ impl FromStr for LogFormat {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "text" => Ok(LogFormat::Text),
-            "json" => Ok(LogFormat::Json),
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
             other => Err(format!(
                 "unknown log format {other:?} (expected one of: text, json)"
             )),
@@ -195,8 +195,8 @@ impl FromStr for TlsMinProtocol {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "1.2" => Ok(TlsMinProtocol::V1_2),
-            "1.3" => Ok(TlsMinProtocol::V1_3),
+            "1.2" => Ok(Self::V1_2),
+            "1.3" => Ok(Self::V1_3),
             other => Err(format!(
                 "unknown TLS min protocol {other:?} (expected one of: 1.2, 1.3)"
             )),

@@ -52,7 +52,7 @@ impl ConfigError {
         value: impl Into<String>,
         reason: impl Into<String>,
     ) -> Self {
-        ConfigError::InvalidValue {
+        Self::InvalidValue {
             var: var.into(),
             value: value.into(),
             reason: reason.into(),
@@ -60,10 +60,10 @@ impl ConfigError {
     }
 
     pub(crate) fn missing(msg: impl Into<String>) -> Self {
-        ConfigError::MissingRequired(msg.into())
+        Self::MissingRequired(msg.into())
     }
 
     pub(crate) fn validation(msg: impl Into<String>) -> Self {
-        ConfigError::Validation(msg.into())
+        Self::Validation(msg.into())
     }
 }

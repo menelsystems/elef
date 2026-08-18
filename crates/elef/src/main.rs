@@ -10,6 +10,10 @@ use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
+#[allow(
+    clippy::print_stderr,
+    reason = "startup errors surface before tracing is initialized"
+)]
 async fn main() -> ExitCode {
     let config = match Config::from_env() {
         Ok(config) => config,

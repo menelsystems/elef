@@ -35,7 +35,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// [`run_backend_probe`]. Combining them into a single state machine would
 /// just mean reconstructing that independence with extra match arms.
 #[derive(Debug, Default)]
-pub struct Readiness {
+pub(crate) struct Readiness {
     draining: AtomicBool,
     backend_ok: AtomicBool,
 }
@@ -43,7 +43,7 @@ pub struct Readiness {
 impl Readiness {
     /// Allocates a fresh, not-ready, not-draining state behind an `Arc`.
     #[must_use]
-    pub fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
@@ -51,7 +51,7 @@ impl Readiness {
     /// shutdown is signaled, *before* waiting for sessions to drain
     /// (`docs/DESIGN.md` § Lifecycle: "flips unready immediately on
     /// SIGTERM so the Service stops routing while draining").
-    pub fn set_draining(&self) {
+    pub(crate) fn set_draining(&self) {
         self.draining.store(true, Ordering::Relaxed);
     }
 
@@ -61,7 +61,7 @@ impl Readiness {
 
     /// `readyz` = backend reachable and not draining.
     #[must_use]
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.backend_ok.load(Ordering::Relaxed) && !self.draining.load(Ordering::Relaxed)
     }
 }
@@ -75,7 +75,7 @@ impl Readiness {
 /// still read as ready. A full auth probe is a later milestone; spending a
 /// real pool connection slot (or a whole separate credential exchange) just
 /// to answer a health check isn't worth it yet.
-pub async fn run_backend_probe(server_cfg: ServerConfig, readiness: Arc<Readiness>) {
+pub(crate) async fn run_backend_probe(server_cfg: ServerConfig, readiness: Arc<Readiness>) {
     loop {
         let ok = probe_once(&server_cfg).await;
         readiness.set_backend_ok(ok);
@@ -106,7 +106,7 @@ async fn probe_once(server_cfg: &ServerConfig) -> bool {
 /// # Errors
 ///
 /// Returns an error if the listener fails to bind.
-pub async fn serve_http(
+pub(crate) async fn serve_http(
     addr: SocketAddr,
     metrics: Arc<Metrics>,
     readiness: Arc<Readiness>,

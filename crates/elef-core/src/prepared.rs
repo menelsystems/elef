@@ -70,9 +70,11 @@ impl StatementKey {
 
 /// One entry in the global [`StatementCache`]: a content-deduplicated
 /// prepared statement, identified by `id` and reachable server-side as
-/// `name` (`ELEF_{id}`). `parse_frame` is the fully encoded, renamed `Parse`
-/// message ready to write to any server connection that doesn't have it yet
-/// (see [`crate::server::ServerConn::link`]'s ensure-parsed step).
+/// `name` (`ELEF_{id}`).
+///
+/// `parse_frame` is the fully encoded, renamed `Parse` message ready to
+/// write to any server connection that doesn't have it yet (see
+/// [`crate::server::ServerConn::link`]'s ensure-parsed step).
 #[derive(Debug)]
 pub struct PreparedStatement {
     /// The global, monotonically assigned id.
@@ -208,9 +210,11 @@ static CACHE_REGISTRY: Mutex<Vec<(Weak<Config>, Arc<StatementCache>)>> = Mutex::
 /// Returns the [`StatementCache`] shared by every client session against
 /// `config`'s pool, creating one (capacity
 /// `config.pool.max_prepared_statements`) the first time this exact
-/// `Arc<Config>` is seen. See the private `CACHE_REGISTRY` static's doc
-/// (just above [`cache_for`] in this module's source) for why this is keyed
-/// the way it is rather than being a plain `OnceLock`.
+/// `Arc<Config>` is seen.
+///
+/// See the private `CACHE_REGISTRY` static's doc (just above [`cache_for`]
+/// in this module's source) for why this is keyed the way it is rather than
+/// being a plain `OnceLock`.
 #[must_use]
 pub fn cache_for(config: &Arc<Config>) -> Arc<StatementCache> {
     let mut registry = CACHE_REGISTRY
@@ -246,7 +250,9 @@ pub enum InsertOutcome {
 
 /// One client session's view of its own prepared statements: the names
 /// *this* client has chosen, each resolved to the global entry it currently
-/// means. Owned by the session across every `link()` call for that client's
+/// means.
+///
+/// Owned by the session across every `link()` call for that client's
 /// lifetime (`docs/DESIGN.md` § Prepared statements — statements outlive
 /// any one transaction cycle).
 #[derive(Debug, Default)]
@@ -305,14 +311,15 @@ pub(crate) enum CloseMarker {
 }
 
 /// One physical server connection's record of which global statement ids it
-/// has actually been sent a `Parse` for, LRU-bounded at
-/// `ELEF_MAX_PREPARED_STATEMENTS` independently of the (content-keyed)
-/// global [`StatementCache`]. A field on [`crate::server::ServerConn`], so
-/// it survives exactly as long as the physical connection does — checked
-/// back into the pool, checked out by a different client, all the way
-/// through — which is what makes "this server already has `ELEF_7`, no need
-/// to re-`Parse` it" a meaningful question to ask across transaction
-/// cycles.
+/// has actually been sent a `Parse` for.
+///
+/// LRU-bounded at `ELEF_MAX_PREPARED_STATEMENTS` independently of the
+/// (content-keyed) global [`StatementCache`]. A field on
+/// [`crate::server::ServerConn`], so it survives exactly as long as the
+/// physical connection does — checked back into the pool, checked out by a
+/// different client, all the way through — which is what makes "this
+/// server already has `ELEF_7`, no need to re-`Parse` it" a meaningful
+/// question to ask across transaction cycles.
 #[derive(Debug, Default)]
 pub struct ServerPreparedSet {
     ids: HashSet<u64>,
@@ -329,7 +336,7 @@ impl ServerPreparedSet {
     /// (Re)configures the eviction bound. Idempotent — safe to call at the
     /// top of every `link()`, since the configured capacity never actually
     /// changes for the life of a process (env-var config, no reload).
-    pub fn set_capacity(&mut self, capacity: usize) {
+    pub const fn set_capacity(&mut self, capacity: usize) {
         self.capacity = capacity;
     }
 
@@ -561,7 +568,7 @@ mod tests {
         // Build two minimal configs via the same map shape used elsewhere; we only
         // care about identity here, so field values are irrelevant beyond what
         // Config::from_env_map requires.
-        let map = std::collections::HashMap::from([
+        let map = HashMap::from([
             ("ELEF_SERVER_HOST".to_string(), "localhost".to_string()),
             ("ELEF_SERVER_PORT".to_string(), "5432".to_string()),
             ("ELEF_SERVER_DBNAME".to_string(), "postgres".to_string()),
