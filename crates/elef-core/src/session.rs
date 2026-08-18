@@ -368,9 +368,16 @@ fn seed_desired_guc(
     reason = "each parameter is genuinely independent per-session context (see the identical \
               reasoning on run_inner); bundling would just relocate them"
 )]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the per-cycle checkout/link/checkin loop plus its prepared-statement setup is one \
+              coherent state machine; the LinkOutcome match already delegates each arm's real work \
+              to conn.rollback()/pool.checkin()/pool.conn_lost(), so splitting further would just \
+              scatter the loop across more functions without shrinking it"
+)]
 async fn run_linked_per_transaction(
     stream: &mut ClientStream,
-    config: &Config,
+    config: &Arc<Config>,
     pool: &PoolHandle,
     mut buf: BytesMut,
     params: &[(String, String)],
@@ -381,6 +388,15 @@ async fn run_linked_per_transaction(
     let decoder = Decoder::default();
     let tracked = tracked_param_names(config);
     let mut desired_guc = seed_desired_guc(&tracked, params);
+    // `ELEF_MAX_PREPARED_STATEMENTS=0` disables prepared-statement support
+    // entirely (`ServerConn::link`'s old clean-rejection path); otherwise this
+    // client's own namespace lives here, across every link() call for its
+    // whole lifetime, and the pool-wide cache is shared with every other
+    // client session against this same `Arc<Config>` (`docs/DESIGN.md` §
+    // Prepared statements; see `crate::prepared::cache_for`).
+    let prepared_cache =
+        (config.pool.max_prepared_statements > 0).then(|| crate::prepared::cache_for(config));
+    let mut client_statements = crate::prepared::ClientPreparedStatements::default();
 
     // Session mode's checkout stays linked for the whole connection, so sending the
     // client its startup-completion response (AuthenticationOk/ParameterStatus dump/
@@ -451,6 +467,10 @@ async fn run_linked_per_transaction(
             timeouts: &config.timeouts,
             metrics: pool.metrics(),
         };
+        let prepared_link_cfg = crate::server::PreparedLinkConfig {
+            cache: prepared_cache.as_deref(),
+            client_statements: &mut client_statements,
+        };
         let outcome = conn
             .link(
                 stream,
@@ -459,6 +479,7 @@ async fn run_linked_per_transaction(
                 &tracked,
                 seed,
                 link_timeouts,
+                prepared_link_cfg,
             )
             .await;
         // Unlink unconditionally rather than duplicating this into every arm below.
@@ -634,6 +655,13 @@ async fn checkout_with_buffering(
     seed: &mut BytesMut,
     pool: &PoolHandle,
 ) -> Result<Option<ServerConn>, SessionError> {
+    #[allow(
+        clippy::large_enum_variant,
+        reason = "ServerConn (grown by the prepared-statement bookkeeping added in milestone 7) \
+                  vastly outweighing the unit ClientGone variant is expected here — this enum is a \
+                  short-lived local returned once from a loop, not stored or collected, so boxing \
+                  it would only add an allocation for no benefit"
+    )]
     enum Progress {
         Checkout(Result<ServerConn, crate::pool::PoolError>),
         ClientGone,

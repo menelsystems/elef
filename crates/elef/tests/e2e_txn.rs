@@ -377,27 +377,68 @@ async fn statement_mode_rejects_explicit_transactions() {
     let _ignored = shutdown_tx.send(true);
 }
 
-/// A named `Parse` (what `Client::prepare` sends) gets a clean `0A000`
-/// error in transaction mode — prepared-statement support lands in
-/// milestone 7 — while an unnamed `Parse` (what `Client::query_typed` sends,
-/// per its own doc comment: "suitable in environments where prepared
-/// statements aren't supported") keeps working normally. Note `Client::query`
-/// itself is *not* a counterexample here: `tokio-postgres` 0.7's `&str`
-/// `ToStatement` impl always routes through `prepare()`, i.e. a *named*
-/// Parse, so it is rejected exactly like `.prepare()` — the unnamed path is
-/// only reachable via the `*_typed` methods or the simple query protocol.
+/// A named `Parse` (what `Client::prepare` sends) is fully supported in
+/// transaction pooling mode once `ELEF_MAX_PREPARED_STATEMENTS > 0` (the
+/// default `200`) — the real protocol-level implementation lands in
+/// milestone 7, see `docs/DESIGN.md` § Prepared statements and
+/// `crates/elef/tests/e2e_prepared.rs` for the fuller test matrix (reuse
+/// across cycles, sharing, eviction, `DISCARD ALL`, ...). This test just
+/// checks the basic happy path both here (alongside the rest of
+/// transaction-mode's e2e coverage) and via [`named_prepare_rejected_when_disabled`]
+/// for the `max=0` escape hatch. Note `Client::query` itself is *not* a
+/// counterexample to "named `Parse`" here: `tokio-postgres` 0.7's `&str`
+/// `ToStatement` impl always routes through `prepare()`, i.e. a named
+/// `Parse`, exactly like `.prepare()` itself — the unnamed path is only
+/// reachable via the `*_typed` methods or the simple query protocol.
 #[tokio::test]
-async fn named_prepare_rejected_but_unnamed_query_works() {
+async fn named_prepare_succeeds_when_enabled() {
     init_tracing();
     let pg = PgContainer::start_trust().await;
     let config = Config::from_env_map(&base_config_map(&pg, "transaction")).expect("valid config");
     let (addr, shutdown_tx, _handle) = spawn_elef(config).await;
     let client = connect_through_elef(addr, &[]).await;
 
+    let stmt = client
+        .prepare("SELECT 1::int4")
+        .await
+        .expect("a named Parse should succeed with prepared statements enabled");
+    let row = client
+        .query_one(&stmt, &[])
+        .await
+        .expect("querying via the prepared statement should succeed");
+    let value: i32 = row.get(0);
+    assert_eq!(value, 1);
+
+    let rows = client
+        .query_typed("SELECT 1::int4", &[])
+        .await
+        .expect("query_typed() (unnamed statement) should still work");
+    let value: i32 = rows[0].get(0);
+    assert_eq!(value, 1);
+
+    let _ignored = shutdown_tx.send(true);
+}
+
+/// `ELEF_MAX_PREPARED_STATEMENTS=0` disables prepared-statement support
+/// entirely: a named `Parse` gets a clean `0A000` rejection (elef's old,
+/// pre-milestone-7 behavior), while an unnamed `Parse` (what
+/// `Client::query_typed` sends, per its own doc comment: "suitable in
+/// environments where prepared statements aren't supported") keeps working
+/// normally.
+#[tokio::test]
+async fn named_prepare_rejected_when_disabled() {
+    init_tracing();
+    let pg = PgContainer::start_trust().await;
+    let mut map = base_config_map(&pg, "transaction");
+    map.insert("ELEF_MAX_PREPARED_STATEMENTS".to_string(), "0".to_string());
+    let config = Config::from_env_map(&map).expect("valid config");
+    let (addr, shutdown_tx, _handle) = spawn_elef(config).await;
+    let client = connect_through_elef(addr, &[]).await;
+
     let err = client
         .prepare("SELECT 1")
         .await
-        .expect_err("a named Parse should be rejected in transaction pooling mode");
+        .expect_err("a named Parse should be rejected when prepared statements are disabled");
     let db_err = err
         .as_db_error()
         .expect("expected a database error, not a connection failure");

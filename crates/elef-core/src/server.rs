@@ -8,7 +8,8 @@
 //! plaintext `ELEF_SERVER_PASSWORD`; there is no stored-secret concept on
 //! this edge (elef must always be able to compute a fresh response).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,10 @@ use elef_proto::backend::{
     TxnStatus, encode_error_response, parse_backend, parse_error_response,
 };
 use elef_proto::frame::{Decoder, Frame};
-use elef_proto::frontend::{PasswordMessage, Query, SaslInitialResponse, SaslResponse};
+use elef_proto::frontend::{
+    Bind, Close, Describe, ObjectKind, Parse, PasswordMessage, Query, SaslInitialResponse,
+    SaslResponse,
+};
 use elef_proto::startup::StartupPacket;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -30,6 +34,10 @@ use tracing::{debug, instrument, warn};
 use crate::auth::{md5, scram};
 use crate::config::{PoolMode, ServerConfig, TimeoutConfig};
 use crate::metrics::Metrics;
+use crate::prepared::{
+    ClientPreparedStatements, CloseMarker, InsertOutcome, PreparedStatement, ServerPreparedSet,
+    StatementCache,
+};
 use crate::tls::{ClientStream, ServerStream, ServerTlsContext};
 
 /// Errors dialing or driving a backend postgres connection.
@@ -131,6 +139,12 @@ pub struct ServerConn<S = ServerStream> {
     /// `server_lifetime` bounds the physical connection's age, not how
     /// recently it was useful.
     pub created_at: Instant,
+    /// Which global prepared-statement ids this physical connection has
+    /// actually been sent a `Parse` for — see `docs/DESIGN.md` § Prepared
+    /// statements and [`crate::prepared::ServerPreparedSet`]'s doc for why
+    /// this lives here rather than on the session: it must travel through
+    /// the pool with the connection, not reset per client.
+    pub prepared: ServerPreparedSet,
 }
 
 impl ServerConn<ServerStream> {
@@ -161,6 +175,7 @@ impl ServerConn<ServerStream> {
             pristine_params: HashMap::new(),
             backend_key: None,
             created_at: Instant::now(),
+            prepared: ServerPreparedSet::default(),
         };
         conn.startup(cfg).await?;
         conn.pristine_params.clone_from(&conn.params);
@@ -299,6 +314,19 @@ impl ServerConn<ServerStream> {
     /// as unsafe to reuse — a mid-something connection could in principle
     /// be cancelled and rolled back instead of discarded outright, but that
     /// refinement is left for later (see `fire_timeout`'s `TODO`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each parameter is genuinely independent link() state (client, mode, GUC maps, \
+                  the seed buffer, timeouts, prepared-statement config); a struct would only \
+                  rename these, not reduce them — see PreparedLinkConfig/LinkTimeouts for the \
+                  two that already got pulled out as their own bundles"
+    )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the select! loop's three branches (client frame, server frame, three timeout \
+                  arms) are the whole point of this function; splitting it further would just \
+                  scatter the state machine across more functions without shrinking it"
+    )]
     pub async fn link(
         &mut self,
         client: &mut ClientStream,
@@ -307,6 +335,7 @@ impl ServerConn<ServerStream> {
         tracked: &HashSet<String>,
         initial_client_bytes: BytesMut,
         timeouts: LinkTimeouts<'_>,
+        prepared_cfg: PreparedLinkConfig<'_>,
     ) -> LinkOutcome {
         if !self.read_buf.is_empty() {
             if let Err(err) = client.write_all(&self.read_buf).await {
@@ -324,6 +353,23 @@ impl ServerConn<ServerStream> {
         let mut last_status = TxnStatus::Idle;
         let mut deadlines = DeadlineSet::start(timeouts.timeouts);
 
+        let PreparedLinkConfig {
+            cache: prepared_cache,
+            client_statements,
+        } = prepared_cfg;
+        if let Some(cache) = prepared_cache {
+            self.prepared.set_capacity(cache.capacity());
+        }
+        let mut pstate = prepared_cache.map(|cache| PreparedLinkState {
+            cache,
+            client: client_statements,
+            server: &mut self.prepared,
+            pending_parse: VecDeque::new(),
+            pending_close: VecDeque::new(),
+            pending_deallocate_all: false,
+            cycle_aborted: false,
+        });
+
         loop {
             tokio::select! {
                 result = read_next_frame(&mut client_r, &mut client_buf, &client_decoder) => {
@@ -338,11 +384,12 @@ impl ServerConn<ServerStream> {
                                 &mut client_w,
                                 &mut server_w,
                                 last_status,
+                                pstate.as_mut(),
                             )
                             .await
                             {
                                 Ok(ClientFrameOutcome::Continue) => {}
-                                Ok(ClientFrameOutcome::RejectedLocally) => deadlines.query = None,
+                                Ok(ClientFrameOutcome::HandledLocally) => deadlines.query = None,
                                 Ok(ClientFrameOutcome::Terminate) => return client_gone_outcome(last_status),
                                 Err(err) => return LinkOutcome::Io(err),
                             }
@@ -366,6 +413,7 @@ impl ServerConn<ServerStream> {
                                 &mut server_buf,
                                 &server_decoder,
                                 &mut last_status,
+                                pstate.as_mut(),
                             )
                             .await
                             {
@@ -421,6 +469,85 @@ pub struct LinkTimeouts<'a> {
     pub timeouts: &'a TimeoutConfig,
     /// Where `*_timeouts_total` counters are recorded.
     pub metrics: &'a Metrics,
+}
+
+/// What [`ServerConn::link`] needs to run the real prepared-statement
+/// protocol (`docs/DESIGN.md` § Prepared statements) rather than the
+/// `ELEF_MAX_PREPARED_STATEMENTS=0` reject path: the shared global cache and
+/// this client's own name→statement map (owned by the session across every
+/// `link()` call for this client's lifetime — see
+/// `crate::session::run_linked_per_transaction`).
+///
+/// `cache` is `None` exactly when `ELEF_MAX_PREPARED_STATEMENTS=0` — the
+/// single switch `link()` uses to pick between the two behaviors.
+pub struct PreparedLinkConfig<'a> {
+    /// The pool-wide statement cache, or `None` to disable prepared
+    /// statements entirely (`ELEF_MAX_PREPARED_STATEMENTS=0`).
+    pub cache: Option<&'a StatementCache>,
+    /// This client's own prepared-statement namespace.
+    pub client_statements: &'a mut ClientPreparedStatements,
+}
+
+/// Mutable per-link state for prepared-statement handling, live only while
+/// `PreparedLinkConfig::cache` is `Some` (`docs/DESIGN.md` § Prepared
+/// statements). Bundled into one struct so [`handle_client_frame`] and
+/// [`handle_server_frame`] each take one optional parameter instead of four.
+struct PreparedLinkState<'a> {
+    cache: &'a StatementCache,
+    /// This client's namespace (see [`PreparedLinkConfig::client_statements`]).
+    client: &'a mut ClientPreparedStatements,
+    /// This physical server connection's Parsed-id set (`self.prepared` on
+    /// [`ServerConn`], borrowed for the duration of one `link()` call).
+    server: &'a mut ServerPreparedSet,
+    /// Global ids of `Parse`s elef has sent to the server but whose
+    /// `ParseComplete`/`ErrorResponse` hasn't arrived yet, in send order
+    /// (server responses are strictly FIFO per connection, so send order is
+    /// enough to route each response correctly without matching by id):
+    /// `Some(id)` for an elef-injected ensure-parsed `Parse` (its
+    /// `ParseComplete` must be swallowed — the client already got its own
+    /// `ParseComplete` locally at `Parse` time), `None` for a real client
+    /// unnamed `Parse` forwarded as-is (its `ParseComplete` must reach the
+    /// client, exactly like before prepared-statement support existed).
+    pending_parse: VecDeque<Option<u64>>,
+    /// Mirrors `pending_parse` for `Close`/`CloseComplete`: [`CloseMarker`]
+    /// records whether each in-flight `Close` was a real client
+    /// `Close(Portal)` passthrough or an elef-injected eviction
+    /// `Close(Statement)`.
+    pending_close: VecDeque<CloseMarker>,
+    /// Set while a client `DEALLOCATE ALL`/`DISCARD ALL` simple `Query` is
+    /// in flight to the server; consulted (and cleared) at the next
+    /// `ReadyForQuery` to decide whether to also clear the client/server
+    /// prepared-statement bookkeeping — but only if no `ErrorResponse`
+    /// arrived first, which clears this flag without acting on it
+    /// (`docs/DESIGN.md`: "on success clear...").
+    pending_deallocate_all: bool,
+    /// Set by the `ErrorResponse` arm of [`handle_server_frame`] (alongside
+    /// draining `pending_parse`/`pending_close`), cleared at the next
+    /// `ReadyForQuery`. Once an error lands mid-cycle, postgres silently
+    /// discards every further message up to the client's `Sync` — but
+    /// nothing stops the *client* from having already pipelined more
+    /// extended-protocol traffic for that same cycle before it even sees
+    /// the error (e.g. `Bind S1` then, without waiting, `Bind S1` again +
+    /// `Sync`). Without this flag elef would keep treating those as normal:
+    /// injecting a `Parse`/marking `ServerPreparedSet` for a statement the
+    /// server will never actually process (it's discarding everything until
+    /// `Sync`), which both leaves a `pending_parse` entry that will never be
+    /// confirmed (tripping the empty-queue `debug_assert` at the next
+    /// `ReadyForQuery`) and poisons the server's set into believing it has a
+    /// statement it doesn't — a later `Bind` on this connection would then
+    /// skip injection and get a spurious `26000` from the *real* postgres.
+    /// While `true`, [`handle_client_frame`] routes to
+    /// `handle_aborted_cycle_frame` instead of the normal per-tag handlers:
+    /// every frame that names a statement (a non-empty `Parse`/`Bind`/
+    /// `Describe(Statement)`/`Close(Statement)`) is dropped silently (no
+    /// forward, no local reply — mirroring postgres's own skip-until-`Sync`
+    /// semantics, which the client is already expecting since real postgres
+    /// wouldn't reply to these either), and everything else (unnamed
+    /// `Parse`/`Bind`, `Describe`/`Close(Portal)`, `Execute`, `Sync`, ...) is
+    /// forwarded raw with zero prepared-statement bookkeeping — no queue
+    /// pushes, since the server won't respond to any of it before `Sync`
+    /// either.
+    cycle_aborted: bool,
 }
 
 /// Records `counter`, sends the client a `FATAL` `ErrorResponse`
@@ -614,20 +741,30 @@ pub(crate) fn is_named_parse(frame: &Frame) -> bool {
 enum ClientFrameOutcome {
     /// Forwarded to the server; the link stays open.
     Continue,
-    /// A rejected named `Parse` was fully handled in place — the client
-    /// already got its `ErrorResponse` and `ReadyForQuery` without anything
-    /// reaching the server. The link stays open, but distinct from
-    /// [`Self::Continue`] so the caller can disarm `ELEF_QUERY_TIMEOUT`:
-    /// nothing was actually sent to the server for that deadline to bound.
-    RejectedLocally,
+    /// The frame was fully handled locally — a rejected/duplicate/unknown
+    /// named `Parse`/`Bind`/`Describe` got its `ErrorResponse` +
+    /// `ReadyForQuery` without anything reaching the server, or a `Parse`/
+    /// `Close(Statement)` was answered with a local `ParseComplete`/
+    /// `CloseComplete`. Distinct from [`Self::Continue`] so the caller can
+    /// disarm `ELEF_QUERY_TIMEOUT`: nothing was actually sent to the server
+    /// for that deadline to bound.
+    HandledLocally,
     /// The client sent `Terminate` — the caller should end the link.
     Terminate,
 }
 
 /// Applies one client-sent frame during a [`ServerConn::link`]: swallows
-/// `Terminate` (reported back to the caller instead), intercepts a named
-/// `Parse` via [`reject_named_parse`], and forwards everything else to the
-/// server as-is.
+/// `Terminate` (reported back to the caller instead) and dispatches to
+/// either the prepared-statement-aware handlers (`prepared` is `Some` —
+/// `docs/DESIGN.md` § Prepared statements) or the plain
+/// `ELEF_MAX_PREPARED_STATEMENTS=0` behavior ([`reject_named_parse`] for a
+/// named `Parse`, forward everything else as-is).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is a distinct piece of link() state (client/server halves, buffers, \
+              status, prepared-statement bookkeeping) that a struct would only rename, not reduce \
+              — see the call site in ServerConn::link"
+)]
 async fn handle_client_frame<CR, CW, SW>(
     frame: Frame,
     client_r: &mut CR,
@@ -636,6 +773,7 @@ async fn handle_client_frame<CR, CW, SW>(
     client_w: &mut CW,
     server_w: &mut SW,
     current_status: TxnStatus,
+    prepared: Option<&mut PreparedLinkState<'_>>,
 ) -> std::io::Result<ClientFrameOutcome>
 where
     CR: AsyncRead + Unpin,
@@ -645,16 +783,108 @@ where
     if frame.tag == b'X' {
         return Ok(ClientFrameOutcome::Terminate);
     }
-    if is_named_parse(&frame) {
-        reject_named_parse(
-            client_r,
-            client_buf,
-            client_decoder,
-            client_w,
-            current_status,
-        )
-        .await?;
-        return Ok(ClientFrameOutcome::RejectedLocally);
+
+    let Some(state) = prepared else {
+        if is_named_parse(&frame) {
+            reject_named_parse(
+                client_r,
+                client_buf,
+                client_decoder,
+                client_w,
+                current_status,
+            )
+            .await?;
+            return Ok(ClientFrameOutcome::HandledLocally);
+        }
+        write_frame(server_w, &frame).await?;
+        return Ok(ClientFrameOutcome::Continue);
+    };
+
+    if state.cycle_aborted {
+        return handle_aborted_cycle_frame(frame, server_w).await;
+    }
+
+    match frame.tag {
+        b'P' => {
+            handle_prepared_parse(
+                frame,
+                state,
+                client_r,
+                client_buf,
+                client_decoder,
+                client_w,
+                server_w,
+                current_status,
+            )
+            .await
+        }
+        b'B' => {
+            handle_prepared_bind(
+                frame,
+                state,
+                client_r,
+                client_buf,
+                client_decoder,
+                client_w,
+                server_w,
+                current_status,
+            )
+            .await
+        }
+        b'D' => {
+            handle_prepared_describe(
+                frame,
+                state,
+                client_r,
+                client_buf,
+                client_decoder,
+                client_w,
+                server_w,
+                current_status,
+            )
+            .await
+        }
+        b'C' => handle_prepared_close(frame, state, client_w, server_w).await,
+        b'Q' => handle_prepared_query(frame, state, server_w).await,
+        _ => {
+            write_frame(server_w, &frame).await?;
+            Ok(ClientFrameOutcome::Continue)
+        }
+    }
+}
+
+/// Handles one client frame while [`PreparedLinkState::cycle_aborted`] is
+/// set: the server already errored and is silently discarding everything up
+/// to the client's `Sync`, so elef mirrors that rather than doing any
+/// prepared-statement bookkeeping for traffic the server will never
+/// respond to (see the field's doc for the bug this closes — a client
+/// pipelining more work into an already-failed cycle before it sees the
+/// error). A frame that names a statement (`Parse` with a non-empty name,
+/// `Bind`/`Describe`/`Close` targeting one) is dropped outright — silently,
+/// like postgres's own skip-until-`Sync` behavior, since the client isn't
+/// expecting a reply to it either. Everything else (unnamed `Parse`/`Bind`,
+/// `Describe`/`Close(Portal)`, `Execute`, `Sync`, `Flush`, `Query`, copy
+/// messages, ...) is forwarded raw with no queue interaction.
+async fn handle_aborted_cycle_frame<SW>(
+    frame: Frame,
+    server_w: &mut SW,
+) -> std::io::Result<ClientFrameOutcome>
+where
+    SW: AsyncWrite + Unpin,
+{
+    let names_a_statement = match frame.tag {
+        b'P' => is_named_parse(&frame),
+        b'B' => Bind::parse(frame.payload.clone()).map_or(true, |bind| !bind.statement.is_empty()),
+        b'D' => Describe::parse(frame.payload.clone()).map_or(true, |d| {
+            d.kind == ObjectKind::Statement && !d.name.is_empty()
+        }),
+        b'C' => Close::parse(frame.payload.clone()).map_or(true, |c| {
+            c.kind == ObjectKind::Statement && !c.name.is_empty()
+        }),
+        _ => false,
+    };
+    if names_a_statement {
+        return Ok(ClientFrameOutcome::HandledLocally);
     }
     write_frame(server_w, &frame).await?;
     Ok(ClientFrameOutcome::Continue)
@@ -678,12 +908,23 @@ enum ServerFrameOutcome {
 /// `ParameterStatus` into `params`/`client_desired`, applies the
 /// `ReadyForQuery` release rule (forwarding `Idle`, forwarding
 /// `InTransaction`/`Failed` in transaction mode, or rejecting it in
-/// statement mode via [`reject_multi_statement_txn`]), and forwards
-/// everything else — watching for a fatal `ErrorResponse` exactly like
-/// [`ServerConn::relay`].
+/// statement mode via [`reject_multi_statement_txn`]) — also clearing the
+/// prepared-statement maps there if a `DEALLOCATE ALL`/`DISCARD ALL` just
+/// succeeded — and forwards everything else, watching for a fatal
+/// `ErrorResponse` exactly like [`ServerConn::relay`].
+///
+/// When `prepared` is `Some`, `ParseComplete`/`CloseComplete` are routed
+/// through [`PreparedLinkState::pending_parse`]/`pending_close` instead of
+/// falling into the generic passthrough arm, and an `ErrorResponse` also
+/// un-marks any still-pending injected `Parse`s (see the rustdoc on
+/// [`PreparedLinkState`]).
 #[allow(
     clippy::too_many_arguments,
-    reason = "each parameter is a distinct piece of link() state (client/server halves, buffers, GUC maps, status) that a struct would only rename, not reduce — see the call site in ServerConn::link"
+    reason = "each parameter is a distinct piece of link() state (client/server halves, buffers, GUC maps, status, prepared-statement bookkeeping) that a struct would only rename, not reduce — see the call site in ServerConn::link"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the per-tag match (ParameterStatus/ParseComplete/CloseComplete/ErrorResponse/ReadyForQuery/passthrough) is the whole point of this function; each arm is already as small as its protocol responsibility allows"
 )]
 async fn handle_server_frame<CW, SR, SW>(
     frame: Frame,
@@ -697,6 +938,7 @@ async fn handle_server_frame<CW, SR, SW>(
     server_buf: &mut BytesMut,
     server_decoder: &Decoder,
     last_status: &mut TxnStatus,
+    prepared: Option<&mut PreparedLinkState<'_>>,
 ) -> std::io::Result<ServerFrameOutcome>
 where
     CW: AsyncWrite + Unpin,
@@ -719,10 +961,88 @@ where
             write_frame(client_w, &frame).await?;
             Ok(ServerFrameOutcome::Continue)
         }
+        b'1' if prepared.is_some() => {
+            // ParseComplete: route via the pending-parse queue rather than the
+            // generic passthrough arm — see PreparedLinkState's doc.
+            let state = prepared.expect("checked is_some above");
+            if let Some(Some(_id)) = state.pending_parse.pop_front() {
+                // swallowed: elef's own ensure-parsed injection, already answered
+                // locally at Parse time.
+                Ok(ServerFrameOutcome::Continue)
+            } else {
+                write_frame(client_w, &frame).await?;
+                Ok(ServerFrameOutcome::Continue)
+            }
+        }
+        b'3' if prepared.is_some() => {
+            // CloseComplete: same routing as ParseComplete above, via pending_close.
+            let state = prepared.expect("checked is_some above");
+            if let Some(CloseMarker::Swallow) = state.pending_close.pop_front() {
+                Ok(ServerFrameOutcome::Continue)
+            } else {
+                write_frame(client_w, &frame).await?;
+                Ok(ServerFrameOutcome::Continue)
+            }
+        }
+        b'E' if prepared.is_some() => {
+            // Any still-pending injected Parse could not have completed — postgres
+            // aborts the rest of this extended-protocol cycle up to the client's next
+            // Sync, so nothing more will confirm them; un-mark them on this server
+            // rather than leaving it believing it has a statement it doesn't
+            // (docs/DESIGN.md's error-path note). Pending Closes never fail in
+            // practice (closing a statement that doesn't exist is a no-op success in
+            // the protocol), but are drained too for the same "nothing more is
+            // coming" reason. A pending DEALLOCATE ALL/DISCARD ALL is aborted, not
+            // acted on — see PreparedLinkState::pending_deallocate_all's doc. Also
+            // marks the rest of this cycle aborted (see
+            // PreparedLinkState::cycle_aborted's doc): the server is about to
+            // silently discard everything else the client sends up to its next
+            // Sync, so elef must stop doing prepared-statement bookkeeping for it
+            // too, or it'll inject Parses the server will never actually process.
+            let state = prepared.expect("checked is_some above");
+            while let Some(pending) = state.pending_parse.pop_front() {
+                if let Some(id) = pending {
+                    state.server.forget(id);
+                }
+            }
+            state.pending_close.clear();
+            state.pending_deallocate_all = false;
+            state.cycle_aborted = true;
+            let fatal = is_fatal(&frame);
+            write_frame(client_w, &frame).await?;
+            Ok(if fatal {
+                ServerFrameOutcome::ServerGone
+            } else {
+                ServerFrameOutcome::Continue
+            })
+        }
         b'Z' => {
             let status = ReadyForQuery::parse(frame.payload.clone())
                 .map_or(TxnStatus::Idle, |rfq| rfq.status);
             *last_status = status;
+            if let Some(state) = prepared {
+                // By any ReadyForQuery, the extended-protocol cycle that could have
+                // produced pending Parse/Close responses is over (a Sync — real or the
+                // implicit one behind a simple Query — always fully drains it first).
+                debug_assert!(
+                    state.pending_parse.is_empty(),
+                    "pending_parse should be fully drained by every ReadyForQuery"
+                );
+                debug_assert!(
+                    state.pending_close.is_empty(),
+                    "pending_close should be fully drained by every ReadyForQuery"
+                );
+                if state.pending_deallocate_all {
+                    state.client.clear();
+                    state.server.clear();
+                }
+                state.pending_deallocate_all = false;
+                // Whatever cycle just ended (cleanly or via the ErrorResponse arm
+                // above), the *next* one — whether that's a later Sync within the
+                // same still-open transaction, or a fresh link() call entirely —
+                // starts un-aborted.
+                state.cycle_aborted = false;
+            }
             match status {
                 TxnStatus::Idle => {
                     write_frame(client_w, &frame).await?;
@@ -764,13 +1084,46 @@ where
 /// `ErrorResponse` (`0A000`) followed by the `ReadyForQuery` the client is
 /// owed to resume sending commands, using `current_status` since nothing
 /// was sent to the server and its transaction state is therefore
-/// unchanged.
+/// unchanged. Only used when `ELEF_MAX_PREPARED_STATEMENTS=0`; see
+/// [`handle_prepared_parse`] for the real thing.
 async fn reject_named_parse<CR, CW>(
     client_r: &mut CR,
     client_buf: &mut BytesMut,
     client_decoder: &Decoder,
     client_w: &mut CW,
     current_status: TxnStatus,
+) -> std::io::Result<()>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+{
+    error_and_skim_to_sync(
+        client_r,
+        client_buf,
+        client_decoder,
+        client_w,
+        current_status,
+        "0A000",
+        "prepared statements are not yet supported in transaction pooling mode",
+    )
+    .await
+}
+
+/// Reads (and discards) client frames up through the next `Sync` — the
+/// extended-protocol cycle elef is aborting locally has nowhere to go — then
+/// reports `code`/`message` as an `ErrorResponse` followed by the
+/// `ReadyForQuery` the client is owed. Shared by every local-rejection path
+/// in prepared-statement handling ([`reject_named_parse`] and the
+/// duplicate-name/unknown-statement cases in [`handle_prepared_parse`]/
+/// [`handle_prepared_bind`]/[`handle_prepared_describe`]).
+async fn error_and_skim_to_sync<CR, CW>(
+    client_r: &mut CR,
+    client_buf: &mut BytesMut,
+    client_decoder: &Decoder,
+    client_w: &mut CW,
+    current_status: TxnStatus,
+    code: &str,
+    message: &str,
 ) -> std::io::Result<()>
 where
     CR: AsyncRead + Unpin,
@@ -783,16 +1136,12 @@ where
             None => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    "client closed the connection while elef was rejecting a named Parse",
+                    "client closed the connection while elef was reporting a protocol error",
                 ));
             }
         }
     }
-    let fields = ErrorFields::minimal(
-        "ERROR",
-        "0A000",
-        "prepared statements are not yet supported in transaction pooling mode",
-    );
+    let fields = ErrorFields::minimal("ERROR", code, message);
     client_w.write_all(&encode_error_response(&fields)).await?;
     client_w
         .write_all(
@@ -802,6 +1151,334 @@ where
             .encode(),
         )
         .await
+}
+
+/// A zero-payload backend message: `Byte1(tag)` + `Int32(4)` length (which
+/// includes only itself, no payload) — the wire form of `ParseComplete`
+/// (`1`), `BindComplete` (`2`), and `CloseComplete` (`3`) alike. elef only
+/// ever needs to *emit* these (as opposed to parse them, which
+/// `elef-proto::backend` already covers) when answering a client-`Parse`/
+/// `Close(Statement)` locally, so a tiny local helper is simpler than a new
+/// `elef-proto` type for a message with no fields.
+fn empty_message(tag: u8) -> [u8; 5] {
+    let mut buf = [0u8; 5];
+    buf[0] = tag;
+    buf[1..].copy_from_slice(&4i32.to_be_bytes());
+    buf
+}
+
+/// Handles a client `Parse` when prepared statements are enabled
+/// (`docs/DESIGN.md` § Prepared statements). An unnamed `Parse` is
+/// unaffected by the naming system — forwarded as-is, with its
+/// `ParseComplete` expected to flow straight back to the client (tracked via
+/// a `None` entry in `pending_parse` so [`handle_server_frame`] knows not to
+/// swallow it). A named `Parse` is resolved to (or creates) a global cache
+/// entry, bound in the client's namespace, and answered with a local
+/// `ParseComplete` — nothing is sent to the server; the server learns about
+/// it lazily, the first time some `Bind`/`Describe` actually needs it (see
+/// [`ensure_parsed`]). Re-`Parse`ing an existing name with the exact same
+/// query/param types is a harmless no-op; a genuine name collision gets
+/// postgres's own `42P05` `duplicate_prepared_statement`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is a distinct piece of link() state threaded through from \
+              handle_client_frame — see the identical reasoning there"
+)]
+async fn handle_prepared_parse<CR, CW, SW>(
+    frame: Frame,
+    state: &mut PreparedLinkState<'_>,
+    client_r: &mut CR,
+    client_buf: &mut BytesMut,
+    client_decoder: &Decoder,
+    client_w: &mut CW,
+    server_w: &mut SW,
+    current_status: TxnStatus,
+) -> std::io::Result<ClientFrameOutcome>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    SW: AsyncWrite + Unpin,
+{
+    let Ok(parse) = Parse::parse(frame.payload.clone()) else {
+        error_and_skim_to_sync::<CR, CW>(
+            client_r,
+            client_buf,
+            client_decoder,
+            client_w,
+            current_status,
+            "08P01",
+            "malformed Parse message",
+        )
+        .await?;
+        return Ok(ClientFrameOutcome::HandledLocally);
+    };
+
+    if parse.name.is_empty() {
+        // Unaffected by the naming system: forward as-is, and expect its own
+        // ParseComplete to flow straight back to the client (None marker).
+        write_frame(server_w, &frame).await?;
+        state.pending_parse.push_back(None);
+        return Ok(ClientFrameOutcome::Continue);
+    }
+
+    let stmt = state.cache.get_or_create(&parse);
+    let name = parse.name.clone();
+    match state.client.insert(name.clone(), stmt) {
+        InsertOutcome::Ok => {
+            client_w.write_all(&empty_message(b'1')).await?;
+            Ok(ClientFrameOutcome::HandledLocally)
+        }
+        InsertOutcome::Conflict => {
+            error_and_skim_to_sync(
+                client_r,
+                client_buf,
+                client_decoder,
+                client_w,
+                current_status,
+                "42P05",
+                &format!("prepared statement \"{name}\" already exists"),
+            )
+            .await?;
+            Ok(ClientFrameOutcome::HandledLocally)
+        }
+    }
+}
+
+/// Handles a client `Bind` when prepared statements are enabled: an unnamed
+/// source statement passes through untouched (it's answered by whatever
+/// unnamed `Parse` immediately preceded it in the same pipeline). A named
+/// source is resolved via the client's namespace (unknown name → `26000`
+/// `invalid_sql_statement_name`, postgres's own "prepared statement does not
+/// exist"), the server is ensured to actually have it
+/// ([`ensure_parsed`]), and the `Bind` is forwarded renamed to the
+/// statement's server-side alias.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is a distinct piece of link() state threaded through from \
+              handle_client_frame — see the identical reasoning there"
+)]
+async fn handle_prepared_bind<CR, CW, SW>(
+    frame: Frame,
+    state: &mut PreparedLinkState<'_>,
+    client_r: &mut CR,
+    client_buf: &mut BytesMut,
+    client_decoder: &Decoder,
+    client_w: &mut CW,
+    server_w: &mut SW,
+    current_status: TxnStatus,
+) -> std::io::Result<ClientFrameOutcome>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    SW: AsyncWrite + Unpin,
+{
+    let Ok(bind) = Bind::parse(frame.payload.clone()) else {
+        error_and_skim_to_sync(
+            client_r,
+            client_buf,
+            client_decoder,
+            client_w,
+            current_status,
+            "08P01",
+            "malformed Bind message",
+        )
+        .await?;
+        return Ok(ClientFrameOutcome::HandledLocally);
+    };
+
+    if bind.statement.is_empty() {
+        write_frame(server_w, &frame).await?;
+        return Ok(ClientFrameOutcome::Continue);
+    }
+
+    let Some(stmt) = state.client.get(&bind.statement) else {
+        error_and_skim_to_sync(
+            client_r,
+            client_buf,
+            client_decoder,
+            client_w,
+            current_status,
+            "26000",
+            &format!("prepared statement \"{}\" does not exist", bind.statement),
+        )
+        .await?;
+        return Ok(ClientFrameOutcome::HandledLocally);
+    };
+
+    ensure_parsed(state, &stmt, server_w).await?;
+    server_w.write_all(&bind.renamed(&stmt.name)).await?;
+    Ok(ClientFrameOutcome::Continue)
+}
+
+/// Handles a client `Describe` when prepared statements are enabled.
+/// Mirrors [`handle_prepared_bind`]'s resolve/ensure-parsed/rename shape for
+/// a non-empty `kind == Statement` name. `kind == Portal` passes through
+/// untouched (portal names are never renamed), and so does
+/// `Describe(Statement, "")` — the unnamed statement, like an unnamed
+/// `Parse`/`Bind`, is unaffected by the naming system entirely (it was never
+/// entered into the client's namespace, so looking it up there would always
+/// wrongly report `does not exist`; some drivers, including
+/// `tokio-postgres`'s unnamed/typed query path, `Describe` the *statement*
+/// rather than the portal to learn parameter types).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is a distinct piece of link() state threaded through from \
+              handle_client_frame — see the identical reasoning there"
+)]
+async fn handle_prepared_describe<CR, CW, SW>(
+    frame: Frame,
+    state: &mut PreparedLinkState<'_>,
+    client_r: &mut CR,
+    client_buf: &mut BytesMut,
+    client_decoder: &Decoder,
+    client_w: &mut CW,
+    server_w: &mut SW,
+    current_status: TxnStatus,
+) -> std::io::Result<ClientFrameOutcome>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    SW: AsyncWrite + Unpin,
+{
+    let Ok(describe) = Describe::parse(frame.payload.clone()) else {
+        error_and_skim_to_sync(
+            client_r,
+            client_buf,
+            client_decoder,
+            client_w,
+            current_status,
+            "08P01",
+            "malformed Describe message",
+        )
+        .await?;
+        return Ok(ClientFrameOutcome::HandledLocally);
+    };
+
+    if describe.kind == ObjectKind::Portal || describe.name.is_empty() {
+        write_frame(server_w, &frame).await?;
+        return Ok(ClientFrameOutcome::Continue);
+    }
+
+    let Some(stmt) = state.client.get(&describe.name) else {
+        error_and_skim_to_sync(
+            client_r,
+            client_buf,
+            client_decoder,
+            client_w,
+            current_status,
+            "26000",
+            &format!("prepared statement \"{}\" does not exist", describe.name),
+        )
+        .await?;
+        return Ok(ClientFrameOutcome::HandledLocally);
+    };
+
+    ensure_parsed(state, &stmt, server_w).await?;
+    let renamed = Describe {
+        kind: ObjectKind::Statement,
+        name: stmt.name.clone(),
+    };
+    server_w.write_all(&renamed.encode()).await?;
+    Ok(ClientFrameOutcome::Continue)
+}
+
+/// Handles a client `Close` when prepared statements are enabled: a
+/// non-empty `Close(Statement, name)` is fully intercepted (the server keeps
+/// the statement cached for other clients — `docs/DESIGN.md`), answered with
+/// a local `CloseComplete`. `Close(Portal)` and `Close(Statement, "")` (the
+/// unnamed statement — never entered into the client's namespace, so it's
+/// unaffected by the naming system the same way an unnamed `Parse`/`Bind`
+/// is) pass through untouched, tracked via `pending_close` so
+/// [`handle_server_frame`] forwards their real `CloseComplete` rather than
+/// mistaking it for an injected eviction close.
+async fn handle_prepared_close<CW, SW>(
+    frame: Frame,
+    state: &mut PreparedLinkState<'_>,
+    client_w: &mut CW,
+    server_w: &mut SW,
+) -> std::io::Result<ClientFrameOutcome>
+where
+    CW: AsyncWrite + Unpin,
+    SW: AsyncWrite + Unpin,
+{
+    let Ok(close) = Close::parse(frame.payload.clone()) else {
+        // Malformed: nothing sensible to intercept, forward as-is like any other
+        // frame elef doesn't deeply understand.
+        write_frame(server_w, &frame).await?;
+        return Ok(ClientFrameOutcome::Continue);
+    };
+
+    if close.kind == ObjectKind::Portal || close.name.is_empty() {
+        write_frame(server_w, &frame).await?;
+        state.pending_close.push_back(CloseMarker::Forward);
+        return Ok(ClientFrameOutcome::Continue);
+    }
+
+    state.client.remove(&close.name);
+    client_w.write_all(&empty_message(b'3')).await?;
+    Ok(ClientFrameOutcome::HandledLocally)
+}
+
+/// Handles a client simple-query `Query` when prepared statements are
+/// enabled: forwards it untouched (elef never intercepts simple-query SQL),
+/// but if its trimmed, case-insensitive text is exactly `DEALLOCATE ALL` or
+/// `DISCARD ALL`, arms [`PreparedLinkState::pending_deallocate_all`] so
+/// [`handle_server_frame`]'s `ReadyForQuery` handling clears the
+/// client/server prepared-statement maps once the server confirms it
+/// actually ran (`docs/DESIGN.md`: other `DEALLOCATE <name>` forms are
+/// forwarded untouched with no special handling — pgbouncer parity).
+async fn handle_prepared_query<SW>(
+    frame: Frame,
+    state: &mut PreparedLinkState<'_>,
+    server_w: &mut SW,
+) -> std::io::Result<ClientFrameOutcome>
+where
+    SW: AsyncWrite + Unpin,
+{
+    if let Ok(query) = Query::parse(frame.payload.clone()) {
+        let trimmed = query
+            .sql
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_ascii_uppercase();
+        if trimmed == "DEALLOCATE ALL" || trimmed == "DISCARD ALL" {
+            state.pending_deallocate_all = true;
+        }
+    }
+    write_frame(server_w, &frame).await?;
+    Ok(ClientFrameOutcome::Continue)
+}
+
+/// Ensures the server behind this link has actually been sent a `Parse` for
+/// `stmt` (`docs/DESIGN.md`'s "inject a `Parse` first, swallow the extra
+/// `ParseComplete`" step): a no-op (beyond bumping LRU recency) if
+/// [`ServerPreparedSet::contains`] already says yes; otherwise sends
+/// `stmt`'s stored `Parse` frame and records the pending swallow. If that
+/// pushes the server's set over `ELEF_MAX_PREPARED_STATEMENTS`, the
+/// resulting eviction is handled here too: a `Close` is injected for the
+/// evicted statement's server-side alias and its `CloseComplete` is queued
+/// to be swallowed the same way.
+async fn ensure_parsed<SW: AsyncWrite + Unpin>(
+    state: &mut PreparedLinkState<'_>,
+    stmt: &Arc<PreparedStatement>,
+    server_w: &mut SW,
+) -> std::io::Result<()> {
+    if state.server.contains(stmt.id) {
+        state.server.touch(stmt.id);
+        return Ok(());
+    }
+    server_w.write_all(&stmt.parse_frame).await?;
+    state.pending_parse.push_back(Some(stmt.id));
+    if let Some(evicted) = state.server.mark_parsed(stmt.id) {
+        let close = Close {
+            kind: ObjectKind::Statement,
+            name: format!("ELEF_{evicted}"),
+        };
+        server_w.write_all(&close.encode()).await?;
+        state.pending_close.push_back(CloseMarker::Swallow);
+    }
+    Ok(())
 }
 
 /// Handles a statement-mode release point where the server reports

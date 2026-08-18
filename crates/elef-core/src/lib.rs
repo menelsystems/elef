@@ -7,6 +7,7 @@ pub mod config;
 pub mod directory;
 pub mod metrics;
 pub mod pool;
+pub mod prepared;
 pub mod server;
 pub mod session;
 pub mod tls;
