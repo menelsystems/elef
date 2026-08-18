@@ -1,0 +1,46 @@
+# Two Services in front of the same elef Deployment (deployment.yaml or
+# multi-replica.yaml):
+#
+# - `elef`: the normal client-facing entrypoint. Load-balances postgres-protocol
+#   connections across whatever replicas are Ready (see the readinessProbe in
+#   deployment.yaml -- a draining pod is dropped from this Service immediately).
+# - `elef-peers`: a *headless* Service (clusterIP: None) whose only purpose is
+#   DNS -- resolving its name returns one A/AAAA record per pod, Ready or not.
+#   elef's cancel-broadcast forwarder (ELEF_PEER_DNS) resolves this name to learn
+#   every peer address to forward an unrecognized CancelRequest to. It is not
+#   meant to be connected to directly. Single-replica deployments don't need it
+#   (see deployment.yaml, which leaves ELEF_PEER_DNS unset) -- it only matters
+#   once you're running multi-replica.yaml.
+apiVersion: v1
+kind: Service
+metadata:
+  name: elef
+  labels:
+    app.kubernetes.io/name: elef
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: elef
+  ports:
+    - name: postgres
+      port: 6432
+      targetPort: postgres
+    - name: http
+      port: 9127
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: elef-peers
+  labels:
+    app.kubernetes.io/name: elef
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: elef
+  ports:
+    - name: postgres
+      port: 6432
+      targetPort: postgres

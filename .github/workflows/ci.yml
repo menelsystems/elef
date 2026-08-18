@@ -30,3 +30,8 @@ jobs:
       # Integration tests use testcontainers; docker is preinstalled on
       # ubuntu-latest runners.
       - run: cargo test --workspace
+
+  # elef-proto's cargo-fuzz targets (crates/elef-proto/fuzz/) are NOT run here:
+  # cargo-fuzz needs nightly + libFuzzer and is meant for long-running/manual
+  # exploration (`cargo fuzz run <target>`), not a per-PR gate. See
+  # docs/DESIGN.md § Testing and README.md's Development section.

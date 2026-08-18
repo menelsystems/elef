@@ -193,12 +193,99 @@ Behavior: `ELEF_SERVER_RESET_QUERY` (`DISCARD ALL`), `ELEF_SERVER_RESET_QUERY_AL
 
 ## Build order (milestones)
 
-1. Workspace scaffold + `elef-proto` framing/startup/auth codec.
-2. Session-mode end-to-end: accept → auth (trust/plain) → pool actor → relay;
+1. ✅ Workspace scaffold + `elef-proto` framing/startup/auth codec.
+2. ✅ Session-mode end-to-end: accept → auth (trust/plain) → pool actor → relay;
    `psql` works through elef against testcontainers.
-3. Auth completion (scram/md5 both edges), TLS both edges.
-4. Transaction + statement modes, reset-query semantics, GUC tracking/replay.
-5. Timeouts, sizing knobs, drain, cancels (local, then broadcast).
-6. Admin console + prometheus/health.
-7. Prepared statements in transaction mode.
-8. Hardening: fuzzing, protocol-abuse tests, docs.
+3. ✅ Auth completion (scram/md5 both edges), TLS both edges.
+4. ✅ Transaction + statement modes, reset-query semantics, GUC tracking/replay.
+5. ✅ Timeouts, sizing knobs, drain, cancels (local, then broadcast).
+6. ✅ Admin console + prometheus/health.
+7. ✅ Prepared statements in transaction mode.
+8. ✅ Hardening: fuzzing, protocol-abuse tests, docs.
+
+v0.1 is feature-complete against this contract. See the "As-built deviations"
+appendix below for every point where the implementation departed from the text
+above (all found in-code, documented at the point of deviation).
+
+## As-built deviations
+
+Deviations from this contract, as actually implemented. This section is additive —
+the contract text above stays intact as the reference; where the two disagree, the
+implementation (and the tests under `crates/elef/tests/`) is ground truth, and this
+list is the record of *why*.
+
+- **Session-mode `ELEF_CLIENT_IDLE_TIMEOUT` gap.** The timeout is enforced for a
+  client waiting between transaction cycles in transaction/statement mode, but not
+  at all in session mode: enforcing it there would mean reaching into the
+  session-mode relay's raw-byte-forward select loop (not a decoded-frame wait like
+  the transaction/statement path), and the knob's main use case — reclaiming a
+  pooled backend from an inactive client — barely applies in session mode anyway,
+  since the backend is pinned to that client regardless of idleness. Left as a
+  documented gap rather than taking on that invasiveness for this milestone. See
+  `crates/elef-core/src/session.rs`'s doc comment on `run_session_mode`.
+
+- **`KILL_CLIENT` granularity.** An idle client (unlinked, waiting on its next
+  frame) is killed immediately — `session.rs` selects on the kill notification
+  alongside the socket read. A linked client (mid-relay, mid-transaction-cycle) is
+  only actually interrupted at its next natural release point, because the
+  relay/link loop in `server.rs` does not select on the kill notification. A client
+  stuck in a long-running query is genuinely not interruptible via `KILL_CLIENT` in
+  this milestone — use a real `CancelRequest` instead. See
+  `crates/elef-core/src/directory.rs`'s "KILL granularity, honestly" module doc.
+
+- **`server_check_query` is hardcoded, not configurable.** Unlike pgbouncer, elef's
+  `ELEF_SERVER_CHECK_DELAY` liveness probe always runs a fixed `SELECT 1` — there is
+  no `ELEF_SERVER_CHECK_QUERY` knob. A bare `SELECT 1` is enough to detect a dead
+  connection, and a configurable query would just be one more thing that could be
+  malformed. See `ServerConn::check_alive` in `crates/elef-core/src/server.rs`.
+
+- **Statement-mode multi-statement-transaction detection is lazy, not
+  query-parsed.** elef never parses `BEGIN` out of `Query` text. Instead it detects
+  a client trying to keep a transaction open across a statement boundary by the
+  server's `ReadyForQuery` status after that statement (`InTransaction`/`Failed`
+  instead of `Idle`) — the same release-rule framing this document already uses for
+  the ordinary transaction-mode release point. See `reject_multi_statement_txn` in
+  `crates/elef-core/src/server.rs`.
+
+- **Prepared-statement cache is keyed per `Arc<Config>`, not a true process-wide
+  singleton.** `crate::prepared::cache_for` maintains a small weak-referenced
+  registry keyed by `Config` identity rather than a single `OnceLock`, so that
+  multiple `elef::serve()` invocations sharing one process (as in the integration
+  test suite, each with its own `ELEF_MAX_PREPARED_STATEMENTS`) get independent
+  caches. In production, one process runs one `elef::serve()` with one `Config`, so
+  this is indistinguishable from a true singleton — the distinction only matters for
+  tests. See the `CACHE_REGISTRY` doc comment in `crates/elef-core/src/prepared.rs`.
+
+- **Client-edge TLS `allow`/`prefer` degrade silently to plaintext-only when no
+  key/cert is configured**, rather than treating a missing cert as a startup error.
+  Both modes already mean "TLS if the client asks *and* elef can offer it,
+  plaintext otherwise" — an unconfigured cert is just that "otherwise" case reached
+  a step earlier. Only `ELEF_CLIENT_TLS_SSLMODE=require` with no key/cert is a
+  startup-fatal error. See `build_client_acceptor` in `crates/elef-core/src/tls.rs`.
+
+- **Reserve-pool promotion and idle/lifetime reaping run on a fixed ~1 second
+  maintenance tick**, not exactly at each connection's precise timeout instant.
+  `TICK_INTERVAL` in `crates/elef-core/src/pool.rs` is not itself
+  user-configurable — it's an implementation cadence, not a pgbouncer-documented
+  knob (pgbouncer doesn't expose one either) — so every duration-based knob in the
+  config reference (`ELEF_RESERVE_POOL_TIMEOUT`, `ELEF_SERVER_IDLE_TIMEOUT`,
+  `ELEF_SERVER_LIFETIME`, etc.) is accurate to within about a second, not exact to
+  the millisecond.
+
+- **Admin console `SHOW SERVERS` reports aggregate counts by state**
+  (idle/active/dialing/resetting/checking), not one row per real backend
+  connection with pid/address/last-activity detail — that per-connection detail
+  isn't plumbed out of the pool actor and wasn't required by this milestone's
+  brief. See `show_servers` in `crates/elef-core/src/admin.rs`.
+
+- **`RELOAD` is present as a command but always errors**, explaining the env-var
+  config model, rather than being entirely absent from the dispatch table — this is
+  intentional (a clear rejection is friendlier than "unknown admin command" for an
+  operator with pgbouncer muscle memory), not a deviation from intent so much as a
+  clarification of how "RELOAD absent by design" (per the non-negotiable scope
+  decisions above) actually surfaces.
+
+- **Client IAM auth and server IAM auth are unimplemented.** The "Phase-2 (design
+  for, don't build)" auth section above was followed literally: both `AuthVerifier`
+  and `CredentialProvider` have exactly the trust/plain/md5/scram implementations
+  this document specifies for v1, and no IAM code paths exist yet.

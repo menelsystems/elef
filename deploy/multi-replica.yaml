@@ -1,0 +1,109 @@
+# Multi-replica variant of deployment.yaml: 3 replicas fronting the same
+# external database, with ELEF_PEER_DNS wired to the headless elef-peers
+# Service (see service.yaml) so cancels work correctly across replicas.
+#
+# Why this is needed at all: a client's Ctrl-C / CancelRequest arrives on a
+# *fresh* TCP connection, and nothing in the postgres protocol guarantees that
+# connection lands on the same pod as the query it's trying to cancel -- an
+# ordinary Service load-balances it wherever. elef fabricates its own
+# BackendKeyData per client rather than forwarding postgres's real one, so a
+# cancel that lands on the wrong pod has to be broadcast to every other pod
+# for a chance at reaching the one that actually recognizes the key. That's
+# what ELEF_PEER_DNS resolving to elef-peers (a headless Service -- see its
+# comment in service.yaml) is for: each pod, on receiving a CancelRequest it
+# doesn't recognize, forwards a ForwardedCancelRequest to every address that
+# name resolves to. A forwarded request is executed locally if recognized, and
+# never re-forwarded again -- so the broadcast can't loop, and it works
+# against a plain Deployment with no peer-id scheme or StatefulSet ordering
+# required. See README.md's "Cancels and multi-replica peering" section and
+# docs/DESIGN.md's Cancels contract.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: elef
+  labels:
+    app.kubernetes.io/name: elef
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # With 3+ replicas a one-at-a-time roll can proceed without a capacity
+      # gap, unlike the single-replica case in deployment.yaml.
+      maxUnavailable: 1
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: elef
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: elef
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9127"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: elef
+          image: elef:0.1.0
+          ports:
+            - name: postgres
+              containerPort: 6432
+            - name: http
+              containerPort: 9127
+          env:
+            - name: ELEF_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: elef-db-credentials
+                  key: database-url
+            - name: ELEF_POOL_MODE
+              value: transaction
+            - name: ELEF_POOL_SIZE
+              value: "20"
+            - name: ELEF_SERVER_TLS_SSLMODE
+              value: verify-full
+            - name: ELEF_SERVER_TLS_CA
+              value: aws-rds
+            - name: ELEF_AUTH_TYPE
+              value: trust
+            # The only difference from the single-replica deployment: point
+            # cancel broadcast at the headless peer-discovery Service. Bare
+            # hostname (no :port) is fine -- elef defaults to its own listen
+            # port (6432) when none is given.
+            - name: ELEF_PEER_DNS
+              value: elef-peers
+            - name: ELEF_ADMIN_USER
+              valueFrom:
+                secretKeyRef:
+                  name: elef-admin-credentials
+                  key: username
+            - name: ELEF_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: elef-admin-credentials
+                  key: password
+            - name: ELEF_LOG_FORMAT
+              value: json
+          resources:
+            requests:
+              cpu: 250m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 3

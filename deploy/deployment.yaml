@@ -1,0 +1,135 @@
+# Single-replica elef fronting an external (e.g. RDS) database.
+#
+# Single replica is the baseline topology: ELEF_PEER_DNS is intentionally unset,
+# so cancels for keys this pod doesn't recognize are just dropped (there is no
+# "other pod" they could belong to). See multi-replica.yaml for the 3-replica
+# variant with cancel broadcast wired up, and README.md for how to choose between
+# them.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: elef
+  labels:
+    app.kubernetes.io/name: elef
+spec:
+  replicas: 1
+  strategy:
+    # A single-replica pooler can't roll without a gap unless the old pod
+    # finishes draining before the new one is required — see the "Rollouts and
+    # draining" section in README.md. maxUnavailable: 0 with a generous
+    # terminationGracePeriodSeconds is the safest default; consider
+    # maxUnavailable: 1 only if brief connection errors during a rollout are
+    # acceptable for your clients.
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: elef
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: elef
+      annotations:
+        # Native prometheus /metrics — no sidecar exporter needed.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9127"
+        prometheus.io/path: "/metrics"
+    spec:
+      # elef has no config file and no RELOAD: a config change is always a pod
+      # restart. Give the drain sequence (SIGTERM -> stop accepting -> finish
+      # linked clients -> exit) enough headroom to actually finish before kube
+      # sends SIGKILL. 30s is a floor for a lightly loaded pool in transaction
+      # mode; raise it if you run long transactions, session mode, or a busy
+      # pool_size.
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: elef
+          image: elef:0.1.0
+          ports:
+            - name: postgres
+              containerPort: 6432
+            - name: http
+              containerPort: 9127
+          env:
+            - name: ELEF_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: elef-db-credentials
+                  key: database-url
+            - name: ELEF_POOL_MODE
+              value: transaction
+            - name: ELEF_POOL_SIZE
+              value: "20"
+            # verify-full against RDS's own CA bundle -- elef embeds the AWS RDS
+            # global-bundle.pem, so no ConfigMap/volume mount is needed just to
+            # verify the backend's certificate.
+            - name: ELEF_SERVER_TLS_SSLMODE
+              value: verify-full
+            - name: ELEF_SERVER_TLS_CA
+              value: aws-rds
+            # Client-facing auth: swap for scram-sha-256/md5 + a real secret
+            # once you're past local smoke-testing. trust accepts any client.
+            - name: ELEF_AUTH_TYPE
+              value: trust
+            - name: ELEF_ADMIN_USER
+              valueFrom:
+                secretKeyRef:
+                  name: elef-admin-credentials
+                  key: username
+            - name: ELEF_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: elef-admin-credentials
+                  key: password
+            - name: ELEF_LOG_FORMAT
+              value: json
+          resources:
+            # elef is one multithreaded process, not one-process-per-core: size
+            # cpu to the concurrency you actually need, not to core count.
+            requests:
+              cpu: 250m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 3
+          # No PreStop hook is needed: elef's own SIGTERM handling already
+          # flips /readyz unready immediately and then drains linked clients
+          # before exiting, which is the behavior a PreStop sleep is normally
+          # standing in for.
+---
+# Referenced by the Deployment above via secretKeyRef. Create for real with
+# `kubectl create secret generic elef-db-credentials
+#    --from-literal=database-url='postgres://user:pass@my-rds-instance...:5432/mydb'`
+# rather than committing literal values -- shown here as a placeholder so the
+# manifest is self-describing.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: elef-db-credentials
+type: Opaque
+stringData:
+  database-url: "postgres://CHANGE_ME:CHANGE_ME@your-rds-endpoint.region.rds.amazonaws.com:5432/yourdb"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: elef-admin-credentials
+type: Opaque
+stringData:
+  username: elefadmin
+  password: CHANGE_ME
