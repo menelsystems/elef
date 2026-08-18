@@ -12,6 +12,10 @@ elef-proto = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# TODO(hoist to workspace): only elef (the binary crate) speaks HTTP so far.
+hyper = { version = "1", features = ["http1", "server"] }
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [dev-dependencies]
 tokio-postgres = { workspace = true }

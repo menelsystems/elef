@@ -14,7 +14,9 @@ use elef_proto::backend::{
 };
 use elef_proto::error::ProtoError;
 use elef_proto::frame::{Decoder, Frame};
-use elef_proto::frontend::{FrontendMessage, parse_frontend};
+use elef_proto::frontend::{
+    FrontendMessage, parse_frontend, parse_sasl_initial_response, parse_sasl_response,
+};
 use elef_proto::startup::{Sniff, StartupPacket, sniff};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -23,6 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
 
+use crate::auth::{md5, scram};
 use crate::config::{AuthType, Config, StoredSecret};
 use crate::pool::PoolHandle;
 
@@ -288,11 +291,285 @@ async fn authenticate_client(
                 )))
             }
         }
-        AuthType::Md5 | AuthType::ScramSha256 => Ok(Some(AuthFailure::static_str(
+        AuthType::Md5 => authenticate_md5(stream, buf, decoder, config).await,
+        AuthType::ScramSha256 => authenticate_scram(stream, buf, decoder, config).await,
+    }
+}
+
+/// Runs the `md5` client-edge exchange: sends `AuthenticationMD5Password`
+/// with a fresh random salt, reads the client's `PasswordMessage`, and
+/// verifies it against the configured secret.
+///
+/// A `StoredSecret::ScramSha256` cannot answer an md5 challenge (SCRAM's
+/// stored/server keys don't reduce back to `md5(password ++ username)`),
+/// so that combination is a clean config-mismatch error rather than a
+/// silent failure — see `docs/DESIGN.md` § Auth.
+async fn authenticate_md5(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    decoder: &Decoder,
+    config: &Config,
+) -> Result<Option<AuthFailure>, SessionError> {
+    let stored_hex = match &config.client_auth.auth_password {
+        Some(StoredSecret::Md5(hash)) => hash.clone(),
+        Some(StoredSecret::Plain(password)) => {
+            let user = config
+                .client_auth
+                .auth_user
+                .as_deref()
+                .unwrap_or(config.server.user.as_str());
+            md5::hash_password(user, password)
+        }
+        Some(StoredSecret::ScramSha256(_)) => {
+            return Ok(Some(AuthFailure::static_str(
+                "28000",
+                "server is configured for md5 auth but ELEF_AUTH_PASSWORD is a SCRAM verifier, \
+                 which cannot answer an md5 challenge",
+            )));
+        }
+        None => {
+            return Ok(Some(AuthFailure::static_str(
+                "0A000",
+                "auth method not yet supported for the configured secret format",
+            )));
+        }
+    };
+
+    let mut rng = StdRng::from_os_rng();
+    let salt: [u8; 4] = rng.random();
+    stream
+        .write_all(&Authentication::Md5Password { salt }.encode())
+        .await?;
+
+    let frame = read_frame(stream, buf, decoder).await?;
+    let FrontendMessage::PasswordMessage(pw) = parse_frontend(frame)? else {
+        return Ok(Some(AuthFailure::static_str(
+            "08P01",
+            "expected PasswordMessage",
+        )));
+    };
+    let supplied = pw.data.strip_suffix(&[0]).unwrap_or(&pw.data);
+    if md5::verify_response(&stored_hex, salt, supplied) {
+        Ok(None)
+    } else {
+        Ok(Some(AuthFailure::static_str(
+            "28P01",
+            "password authentication failed",
+        )))
+    }
+}
+
+/// Runs the `scram-sha-256` client-edge exchange: elef is the SCRAM
+/// server/verifier. Resolves a [`scram::Verifier`] from the configured
+/// secret (a stored verifier used as-is, or a plaintext secret hashed on
+/// the fly with a fresh salt), then drives the four-message SASL exchange.
+///
+/// A `StoredSecret::Md5` cannot produce SCRAM keys (they aren't derivable
+/// from an md5 hash), so that combination is a clean config-mismatch error.
+async fn authenticate_scram(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    decoder: &Decoder,
+    config: &Config,
+) -> Result<Option<AuthFailure>, SessionError> {
+    let verifier = match &config.client_auth.auth_password {
+        Some(StoredSecret::ScramSha256(raw)) => match scram::Verifier::parse(raw) {
+            Ok(v) => v,
+            Err(_err) => {
+                return Ok(Some(AuthFailure::static_str(
+                    "XX000",
+                    "configured SCRAM verifier (ELEF_AUTH_PASSWORD) is malformed",
+                )));
+            }
+        },
+        Some(StoredSecret::Plain(password)) => {
+            let mut rng = StdRng::from_os_rng();
+            let mut salt = [0u8; 16];
+            rng.fill(&mut salt);
+            scram::Verifier::derive(password, &salt, scram::DEFAULT_ITERATIONS)
+        }
+        Some(StoredSecret::Md5(_)) => {
+            return Ok(Some(AuthFailure::static_str(
+                "28000",
+                "server is configured for scram-sha-256 auth but ELEF_AUTH_PASSWORD is an md5 \
+                 hash, which cannot produce SCRAM keys",
+            )));
+        }
+        None => {
+            return Ok(Some(AuthFailure::static_str(
+                "0A000",
+                "auth method not yet supported for the configured secret format",
+            )));
+        }
+    };
+
+    run_scram_exchange(stream, buf, decoder, &verifier).await
+}
+
+/// Drives the SCRAM-SHA-256 SASL exchange with elef as the verifier:
+/// offers the mechanism, reads `SASLInitialResponse`, replies with a
+/// challenge (`AuthenticationSASLContinue`), reads `SASLResponse`, verifies
+/// the client's proof, and — only on success — sends
+/// `AuthenticationSASLFinal` carrying elef's own server signature.
+async fn run_scram_exchange(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    decoder: &Decoder,
+    verifier: &scram::Verifier,
+) -> Result<Option<AuthFailure>, SessionError> {
+    stream
+        .write_all(
+            &Authentication::Sasl {
+                mechanisms: vec![scram::MECHANISM.to_string()],
+            }
+            .encode(),
+        )
+        .await?;
+
+    let parsed_first = match receive_client_first(stream, buf, decoder).await? {
+        Ok(v) => v,
+        Err(failure) => return Ok(Some(failure)),
+    };
+
+    let mut rng = StdRng::from_os_rng();
+    let server_first = scram::build_server_first(
+        &parsed_first.nonce,
+        &mut rng,
+        &verifier.salt,
+        verifier.iterations,
+    );
+    stream
+        .write_all(
+            &Authentication::SaslContinue {
+                data: Bytes::copy_from_slice(server_first.raw.as_bytes()),
+            }
+            .encode(),
+        )
+        .await?;
+
+    let parsed_final = match receive_client_final(stream, buf, decoder, &server_first).await? {
+        Ok(v) => v,
+        Err(failure) => return Ok(Some(failure)),
+    };
+
+    let auth_msg = scram::auth_message(
+        &parsed_first.bare,
+        &server_first.raw,
+        &parsed_final.without_proof,
+    );
+    if !scram::verify_client_proof(verifier, &auth_msg, &parsed_final.proof) {
+        return Ok(Some(AuthFailure::static_str(
+            "28P01",
+            "password authentication failed",
+        )));
+    }
+
+    let server_sig = scram::server_signature_for(verifier, &auth_msg);
+    stream
+        .write_all(
+            &Authentication::SaslFinal {
+                data: Bytes::copy_from_slice(scram::server_final_message(&server_sig).as_bytes()),
+            }
+            .encode(),
+        )
+        .await?;
+
+    Ok(None)
+}
+
+/// Reads and parses the client's `SASLInitialResponse`, up through a valid
+/// `client-first-message`. Split out of [`run_scram_exchange`] to stay
+/// under clippy's function-length lint; the two share `AuthFailure`
+/// construction rather than each inlining its own error handling.
+async fn receive_client_first(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    decoder: &Decoder,
+) -> Result<Result<scram::ClientFirst, AuthFailure>, SessionError> {
+    let frame = read_frame(stream, buf, decoder).await?;
+    let FrontendMessage::PasswordMessage(msg) = parse_frontend(frame)? else {
+        return Ok(Err(AuthFailure::static_str(
+            "08P01",
+            "expected SASLInitialResponse",
+        )));
+    };
+    let Ok(initial) = parse_sasl_initial_response(msg.data) else {
+        return Ok(Err(AuthFailure::static_str(
+            "08P01",
+            "malformed SASLInitialResponse",
+        )));
+    };
+    if initial.mechanism != scram::MECHANISM {
+        return Ok(Err(AuthFailure::static_str(
             "0A000",
-            "auth method not yet supported",
+            "unsupported SASL mechanism",
+        )));
+    }
+    let Some(data) = initial.data else {
+        return Ok(Err(AuthFailure::static_str(
+            "08P01",
+            "SASLInitialResponse had no initial response data",
+        )));
+    };
+    let Ok(client_first) = std::str::from_utf8(&data) else {
+        return Ok(Err(AuthFailure::static_str(
+            "08P01",
+            "client-first-message is not valid UTF-8",
+        )));
+    };
+    match scram::parse_client_first(client_first) {
+        Ok(v) => Ok(Ok(v)),
+        Err(scram::ScramError::UnsupportedChannelBinding) => Ok(Err(AuthFailure::static_str(
+            "0A000",
+            "client requested channel binding, which elef does not support (no TLS on this edge)",
+        ))),
+        Err(_err) => Ok(Err(AuthFailure::static_str(
+            "08P01",
+            "malformed client-first-message",
         ))),
     }
+}
+
+/// Reads and parses the client's `SASLResponse`, up through a valid
+/// `client-final-message` whose nonce matches `server_first`'s. Split out
+/// of [`run_scram_exchange`] to stay under clippy's function-length lint.
+async fn receive_client_final(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    decoder: &Decoder,
+    server_first: &scram::ServerFirst,
+) -> Result<Result<scram::ClientFinal, AuthFailure>, SessionError> {
+    let frame = read_frame(stream, buf, decoder).await?;
+    let FrontendMessage::PasswordMessage(msg) = parse_frontend(frame)? else {
+        return Ok(Err(AuthFailure::static_str(
+            "08P01",
+            "expected SASLResponse",
+        )));
+    };
+    // parse_sasl_response never fails (it's the whole payload, verbatim).
+    let response = parse_sasl_response(msg.data).expect("parse_sasl_response is infallible");
+    let Ok(client_final_str) = std::str::from_utf8(&response.data) else {
+        return Ok(Err(AuthFailure::static_str(
+            "08P01",
+            "client-final-message is not valid UTF-8",
+        )));
+    };
+    let parsed_final = match scram::parse_client_final(client_final_str) {
+        Ok(v) => v,
+        Err(_err) => {
+            return Ok(Err(AuthFailure::static_str(
+                "08P01",
+                "malformed client-final-message",
+            )));
+        }
+    };
+    if parsed_final.nonce != server_first.combined_nonce {
+        return Ok(Err(AuthFailure::static_str(
+            "28P01",
+            "password authentication failed",
+        )));
+    }
+    Ok(Ok(parsed_final))
 }
 
 /// Sniffs and parses the client's startup phase: `SSLRequest`/`GSSENCRequest`

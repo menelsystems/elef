@@ -6,7 +6,9 @@
 //! Architecture).
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -14,6 +16,7 @@ use tokio::time::sleep;
 use tracing::{debug, error, instrument, warn};
 
 use crate::config::{Config, PoolConfig, ServerConfig, TimeoutConfig};
+use crate::metrics::Metrics;
 use crate::server::{ServerConn, ServerError};
 
 /// How many times [`Actor::spawn_dial`] retries a failed dial (connect or
@@ -78,6 +81,7 @@ enum PoolMsg {
 pub struct PoolHandle {
     tx: mpsc::Sender<PoolMsg>,
     query_wait_timeout: Duration,
+    metrics: Arc<Metrics>,
 }
 
 impl PoolHandle {
@@ -97,7 +101,12 @@ impl PoolHandle {
         match tokio::time::timeout(self.query_wait_timeout, reply_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_recv_err)) => Err(PoolError::ShuttingDown),
-            Err(_elapsed) => Err(PoolError::WaitTimeout),
+            Err(_elapsed) => {
+                self.metrics
+                    .checkout_wait_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(PoolError::WaitTimeout)
+            }
         }
     }
 
@@ -116,13 +125,16 @@ impl PoolHandle {
 }
 
 /// Spawns the pool actor task and returns a handle to it. `min_pool_size`
-/// connections are dialed immediately in the background.
+/// connections are dialed immediately in the background. `metrics` is
+/// updated at every accounting transition the actor makes (see
+/// `docs/DESIGN.md` § Observability).
 #[must_use]
-pub fn spawn(config: &Config) -> PoolHandle {
+pub fn spawn(config: &Config, metrics: Arc<Metrics>) -> PoolHandle {
     let (tx, rx) = mpsc::channel(1024);
     let handle = PoolHandle {
         tx: tx.clone(),
         query_wait_timeout: config.timeouts.query_wait_timeout,
+        metrics: Arc::clone(&metrics),
     };
     let actor = Actor {
         server_cfg: config.server.clone(),
@@ -134,10 +146,16 @@ pub fn spawn(config: &Config) -> PoolHandle {
         inflight_resets: 0,
         waiting: VecDeque::new(),
         self_tx: tx,
+        metrics,
     };
     tokio::spawn(actor.run(rx));
     handle
 }
+
+/// A waiter queued for a checkout, paired with the [`Instant`] it was
+/// enqueued at so [`Metrics::record_checkout_wait`] can be called on
+/// dequeue.
+type Waiter = (Instant, CheckoutReply);
 
 struct Actor {
     server_cfg: ServerConfig,
@@ -147,8 +165,9 @@ struct Actor {
     in_use: u32,
     inflight_dials: u32,
     inflight_resets: u32,
-    waiting: VecDeque<CheckoutReply>,
+    waiting: VecDeque<Waiter>,
     self_tx: mpsc::Sender<PoolMsg>,
+    metrics: Arc<Metrics>,
 }
 
 impl Actor {
@@ -171,11 +190,20 @@ impl Actor {
                 PoolMsg::CheckIn { conn, dirty } => self.handle_checkin(conn, dirty),
                 PoolMsg::ConnLost => {
                     self.in_use = self.in_use.saturating_sub(1);
+                    self.metrics
+                        .servers_lost_total
+                        .fetch_add(1, Ordering::Relaxed);
                     self.dispatch_waiting_or_dial();
                 }
                 PoolMsg::Dialed { result, waiter } => self.handle_dialed(result, waiter),
                 PoolMsg::ResetDone { result } => self.handle_reset_done(result),
             }
+            // The actor is the single owner of idle/in_use/inflight_*/waiting, so
+            // re-deriving every gauge from that authoritative state after each
+            // message is handled is simpler and safer than threading paired
+            // increments/decrements through every call site above — see the
+            // struct-level doc on `Metrics` for why gauges are modeled this way.
+            self.sync_gauges();
         }
         debug!("pool actor shutting down: handle channel closed");
     }
@@ -186,6 +214,24 @@ impl Actor {
             .saturating_add(self.in_use)
             .saturating_add(self.inflight_dials)
             .saturating_add(self.inflight_resets)
+    }
+
+    fn sync_gauges(&self) {
+        let idle_len = u64::try_from(self.idle.len()).unwrap_or(u64::MAX);
+        let waiting_len = u64::try_from(self.waiting.len()).unwrap_or(u64::MAX);
+        self.metrics.servers_idle.store(idle_len, Ordering::Relaxed);
+        self.metrics
+            .servers_active
+            .store(u64::from(self.in_use), Ordering::Relaxed);
+        self.metrics
+            .servers_dialing
+            .store(u64::from(self.inflight_dials), Ordering::Relaxed);
+        self.metrics
+            .servers_resetting
+            .store(u64::from(self.inflight_resets), Ordering::Relaxed);
+        self.metrics
+            .checkouts_waiting
+            .store(waiting_len, Ordering::Relaxed);
     }
 
     fn handle_checkout(&mut self, reply: CheckoutReply) {
@@ -207,7 +253,7 @@ impl Actor {
         if self.total() < self.pool_cfg.pool_size {
             self.spawn_dial(Some(reply));
         } else {
-            self.waiting.push_back(reply);
+            self.waiting.push_back((Instant::now(), reply));
         }
     }
 
@@ -234,9 +280,15 @@ impl Actor {
             }
             (Ok(conn), None) => self.idle.push_back(conn),
             (Err(err), Some(waiter)) => {
+                self.metrics
+                    .server_dial_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
                 let _ignored = waiter.send(Err(PoolError::Dial(err)));
             }
             (Err(err), None) => {
+                self.metrics
+                    .server_dial_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
                 error!(error = %err, "min_pool_size pre-warm dial failed");
             }
         }
@@ -244,9 +296,13 @@ impl Actor {
 
     fn handle_reset_done(&mut self, result: Option<ServerConn>) {
         self.inflight_resets = self.inflight_resets.saturating_sub(1);
-        match result {
-            Some(conn) => self.deliver(conn),
-            None => self.dispatch_waiting_or_dial(),
+        if let Some(conn) = result {
+            self.deliver(conn);
+        } else {
+            self.metrics
+                .reset_failures_total
+                .fetch_add(1, Ordering::Relaxed);
+            self.dispatch_waiting_or_dial();
         }
     }
 
@@ -261,7 +317,10 @@ impl Actor {
         }
         self.in_use += 1;
         match waiter.send(Ok(conn)) {
-            Ok(()) => None,
+            Ok(()) => {
+                self.metrics.checkouts_total.fetch_add(1, Ordering::Relaxed);
+                None
+            }
             Err(returned) => {
                 self.in_use -= 1;
                 Some(returned.expect("offer() only ever sends Ok(conn)"))
@@ -277,7 +336,13 @@ impl Actor {
     /// pop-and-send-and-forget leaks the slot forever whenever a waiter's
     /// `query_wait_timeout` has already fired.
     fn deliver(&mut self, mut conn: ServerConn) {
-        while let Some(waiter) = self.waiting.pop_front() {
+        while let Some((enqueued_at, waiter)) = self.waiting.pop_front() {
+            if waiter.is_closed() {
+                // Gave up before we got here; don't count wait time for a checkout
+                // nobody is receiving.
+                continue;
+            }
+            self.metrics.record_checkout_wait(enqueued_at.elapsed());
             match self.offer(waiter, conn) {
                 None => return,
                 Some(returned) => conn = returned,
@@ -290,10 +355,11 @@ impl Actor {
     /// mid-use, a waiter that was counting on that slot needs a fresh dial
     /// to replace it.
     fn dispatch_waiting_or_dial(&mut self) {
-        while let Some(waiter) = self.waiting.pop_front() {
+        while let Some((enqueued_at, waiter)) = self.waiting.pop_front() {
             if waiter.is_closed() {
                 continue;
             }
+            self.metrics.record_checkout_wait(enqueued_at.elapsed());
             self.spawn_dial(Some(waiter));
             return;
         }
@@ -301,6 +367,9 @@ impl Actor {
 
     fn spawn_dial(&mut self, waiter: Option<CheckoutReply>) {
         self.inflight_dials += 1;
+        self.metrics
+            .server_dials_total
+            .fetch_add(1, Ordering::Relaxed);
         let server_cfg = self.server_cfg.clone();
         let connect_timeout = self.timeouts.server_connect_timeout;
         let retry_delay = self.timeouts.server_login_retry;
@@ -316,6 +385,7 @@ impl Actor {
     /// [`Self::run`]. Reports back via [`PoolMsg::ResetDone`].
     fn spawn_reset(&mut self, mut conn: ServerConn) {
         self.inflight_resets += 1;
+        self.metrics.resets_total.fetch_add(1, Ordering::Relaxed);
         let reset_query = self.pool_cfg.server_reset_query.clone();
         let self_tx = self.self_tx.clone();
         tokio::spawn(async move {

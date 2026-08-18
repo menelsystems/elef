@@ -14,6 +14,12 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 humantime = { workspace = true }
 rand = { workspace = true } # TODO(hoist to workspace): already a workspace dep, just wasn't wired into elef-core yet
+hmac = { workspace = true }
+sha2 = { workspace = true }
+md-5 = { workspace = true }
+pbkdf2 = { workspace = true, features = ["hmac"] }
+base64 = { workspace = true }
+stringprep = { workspace = true }
 
 [lints]
 workspace = true

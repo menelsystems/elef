@@ -2,27 +2,30 @@
 //! auth, and the `server_reset_query` used before a session-mode connection
 //! re-enters the pool.
 //!
-//! Server-edge auth in this milestone supports only `trust`
-//! (`AuthenticationOk` immediately) and cleartext-password; a server
-//! demanding md5 or SCRAM is a clean, typed error rather than a later
-//! panic — full server-edge scram/md5 is a later milestone (see
-//! `docs/DESIGN.md` § Auth).
+//! Server-edge auth speaks `trust` (`AuthenticationOk` immediately),
+//! cleartext-password, `md5`, and `scram-sha-256` — see `docs/DESIGN.md`
+//! § Auth's `CredentialProvider`. All four answer challenges from a single
+//! plaintext `ELEF_SERVER_PASSWORD`; there is no stored-secret concept on
+//! this edge (elef must always be able to compute a fresh response).
 
 use std::collections::HashMap;
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use elef_proto::backend::{
     Authentication, BackendKeyData, BackendMessage, TxnStatus, parse_backend, parse_error_response,
 };
 use elef_proto::frame::{Decoder, Frame};
-use elef_proto::frontend::{PasswordMessage, Query};
+use elef_proto::frontend::{PasswordMessage, Query, SaslInitialResponse, SaslResponse};
 use elef_proto::startup::StartupPacket;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, instrument, warn};
 
+use crate::auth::{md5, scram};
 use crate::config::ServerConfig;
 
 /// Errors dialing or driving a backend postgres connection.
@@ -47,9 +50,10 @@ pub enum ServerError {
         /// The server's error message.
         message: String,
     },
-    /// The server demanded an auth method elef does not yet speak on the
-    /// server edge.
-    #[error("server demanded {method}, which elef does not yet support on the server edge")]
+    /// The server demanded an auth method elef does not speak on the
+    /// server edge (or a SASL mechanism list that doesn't include
+    /// `SCRAM-SHA-256`).
+    #[error("server demanded {method}, which elef does not support on the server edge")]
     UnsupportedAuth {
         /// The auth method name, for logging.
         method: &'static str,
@@ -57,6 +61,20 @@ pub enum ServerError {
     /// The server asked for a password but `ELEF_SERVER_PASSWORD` is unset.
     #[error("postgres server requested a password but none is configured (ELEF_SERVER_PASSWORD)")]
     NoPassword,
+    /// A message arrived out of order, or with unparseable contents, during
+    /// the md5 or SCRAM exchange.
+    #[error("malformed authentication exchange with postgres server: {reason}")]
+    MalformedAuth {
+        /// What was expected instead, for logging.
+        reason: &'static str,
+    },
+    /// The server's SCRAM `AuthenticationSASLFinal` signature didn't match
+    /// what elef computed from `ELEF_SERVER_PASSWORD` — i.e. the *server*
+    /// side of the mutual exchange failed to prove itself. Rejected rather
+    /// than ignored: skipping this check would silently downgrade SCRAM's
+    /// mutual authentication to one-directional.
+    #[error("postgres server's SCRAM server-signature did not verify")]
+    ServerSignatureMismatch,
 }
 
 /// A live connection to the backend postgres server: the transport plus
@@ -257,13 +275,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerConn<S> {
                     };
                     self.write_bytes(&msg.encode()).await?;
                 }
-                BackendMessage::Authentication(Authentication::Md5Password { .. }) => {
-                    return Err(ServerError::UnsupportedAuth { method: "md5" });
+                BackendMessage::Authentication(Authentication::Md5Password { salt }) => {
+                    let password = cfg.password.as_ref().ok_or(ServerError::NoPassword)?;
+                    let stored = md5::hash_password(&cfg.user, password.expose());
+                    let response = md5::challenge_response(&stored, salt);
+                    let mut data = BytesMut::from(response.as_bytes());
+                    data.extend_from_slice(&[0]);
+                    let msg = PasswordMessage {
+                        data: data.freeze(),
+                    };
+                    self.write_bytes(&msg.encode()).await?;
                 }
-                BackendMessage::Authentication(Authentication::Sasl { .. }) => {
-                    return Err(ServerError::UnsupportedAuth {
-                        method: "scram-sha-256",
-                    });
+                BackendMessage::Authentication(Authentication::Sasl { mechanisms }) => {
+                    if !mechanisms.iter().any(|m| m == scram::MECHANISM) {
+                        return Err(ServerError::UnsupportedAuth {
+                            method: "sasl (server did not offer SCRAM-SHA-256)",
+                        });
+                    }
+                    let password = cfg.password.as_ref().ok_or(ServerError::NoPassword)?;
+                    self.run_scram_client(password.expose()).await?;
                 }
                 BackendMessage::Authentication(_) => {
                     return Err(ServerError::UnsupportedAuth {
@@ -288,6 +318,96 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerConn<S> {
             }
         }
         Ok(())
+    }
+
+    /// Runs the SCRAM-SHA-256 exchange with elef as the SASL *client*:
+    /// sends `SASLInitialResponse`, reads `AuthenticationSASLContinue`,
+    /// computes and sends the client proof via `SASLResponse`, then reads
+    /// `AuthenticationSASLFinal` and verifies the server's signature
+    /// (`docs/DESIGN.md` § Auth — mutual authentication is not optional).
+    ///
+    /// Returns with the connection parked right after
+    /// `AuthenticationSASLFinal`; the caller's `startup()` loop reads the
+    /// `AuthenticationOk` that follows in the normal course of its loop.
+    async fn run_scram_client(&mut self, password: &str) -> Result<(), ServerError> {
+        let mut rng = StdRng::from_os_rng();
+        let client_nonce = scram::generate_nonce(&mut rng);
+        let client_first = scram::client_first_message(&client_nonce);
+        let init = SaslInitialResponse {
+            mechanism: scram::MECHANISM.to_string(),
+            data: Some(Bytes::from(client_first)),
+        };
+        self.write_bytes(&init.encode()).await?;
+
+        let frame = self.read_frame().await?;
+        let BackendMessage::Authentication(Authentication::SaslContinue { data }) =
+            parse_backend(frame)?
+        else {
+            return Err(ServerError::MalformedAuth {
+                reason: "expected AuthenticationSASLContinue",
+            });
+        };
+        let server_first_str =
+            std::str::from_utf8(&data).map_err(|_e| ServerError::MalformedAuth {
+                reason: "server-first-message is not valid UTF-8",
+            })?;
+        let server_first = scram::parse_server_first(server_first_str).map_err(|_e| {
+            ServerError::MalformedAuth {
+                reason: "malformed server-first-message",
+            }
+        })?;
+        // RFC 5802 §5: the client MUST verify that the combined nonce
+        // returned by the server starts with the nonce it sent, and abort
+        // otherwise — a server (or an attacker splicing messages between
+        // exchanges) that doesn't extend our nonce cannot be trusted.
+        if !scram::nonce_extends_client(&server_first.combined_nonce, &client_nonce) {
+            return Err(ServerError::MalformedAuth {
+                reason: "server-first-message nonce does not extend the client nonce",
+            });
+        }
+
+        let bare = scram::client_first_bare(&client_nonce);
+        let cfwp = scram::client_final_without_proof(&server_first.combined_nonce);
+        let auth_msg = scram::auth_message(&bare, server_first_str, &cfwp);
+        let cp = scram::compute_client_proof(
+            password,
+            &server_first.salt,
+            server_first.iterations,
+            &auth_msg,
+        );
+        let client_final = scram::client_final_message(&cfwp, &cp.proof);
+        let resp = SaslResponse {
+            data: Bytes::from(client_final),
+        };
+        self.write_bytes(&resp.encode()).await?;
+
+        let frame = self.read_frame().await?;
+        match parse_backend(frame)? {
+            BackendMessage::Authentication(Authentication::SaslFinal { data }) => {
+                let server_final_str =
+                    std::str::from_utf8(&data).map_err(|_e| ServerError::MalformedAuth {
+                        reason: "server-final-message is not valid UTF-8",
+                    })?;
+                let server_sig = scram::parse_server_final(server_final_str).map_err(|_e| {
+                    ServerError::MalformedAuth {
+                        reason: "malformed server-final-message",
+                    }
+                })?;
+                if !crate::auth::constant_time_eq(&server_sig, &cp.server_signature) {
+                    return Err(ServerError::ServerSignatureMismatch);
+                }
+                Ok(())
+            }
+            BackendMessage::ErrorResponse(fields) => Err(ServerError::Rejected {
+                message: fields
+                    .message()
+                    .unwrap_or("scram authentication failed")
+                    .to_string(),
+            }),
+            _other => Err(ServerError::MalformedAuth {
+                reason: "expected AuthenticationSASLFinal",
+            }),
+        }
     }
 
     /// Runs `reset_query` via the simple query protocol and drains to

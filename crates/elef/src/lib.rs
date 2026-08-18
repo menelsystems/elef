@@ -4,15 +4,21 @@
 //! [`serve`] directly against an already-bound listener so they can learn
 //! the ephemeral port elef picked.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use elef_core::config::Config;
+use elef_core::metrics::Metrics;
 use elef_core::{pool, session};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{info, warn};
+
+mod http;
+
+use http::Readiness;
 
 /// Binds `config.listen_addr` and runs elef until `shutdown` sends `true`,
 /// then drains active client sessions before returning.
@@ -37,9 +43,23 @@ pub async fn serve(
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let config = Arc::new(config);
-    let pool = pool::spawn(&config);
+    let metrics = Metrics::new();
+    let readiness = Readiness::new();
+    let pool = pool::spawn(&config, Arc::clone(&metrics));
     let local_addr = listener.local_addr()?;
     info!(addr = %local_addr, "elef listening");
+
+    let http_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.http.port);
+    let http_task = tokio::spawn(http::serve_http(
+        http_addr,
+        Arc::clone(&metrics),
+        Arc::clone(&readiness),
+    ));
+    let probe_task = tokio::spawn(http::run_backend_probe(
+        config.server.clone(),
+        Arc::clone(&readiness),
+    ));
+    info!(addr = %http_addr, "elef observability http listening");
 
     let active = Arc::new(AtomicU32::new(0));
     let mut sessions = JoinSet::new();
@@ -49,9 +69,18 @@ pub async fn serve(
             biased;
             changed = shutdown.changed() => {
                 match changed {
-                    Ok(()) if *shutdown.borrow() => break,
+                    Ok(()) if *shutdown.borrow() => {
+                        // Flip unready *before* the drain wait below, per
+                        // docs/DESIGN.md § Lifecycle, so the Service stops
+                        // routing new traffic here while sessions finish.
+                        readiness.set_draining();
+                        break;
+                    }
                     Ok(()) => {}
-                    Err(_closed) => break,
+                    Err(_closed) => {
+                        readiness.set_draining();
+                        break;
+                    }
                 }
             }
             accepted = listener.accept() => {
@@ -65,10 +94,13 @@ pub async fn serve(
                 if active.load(Ordering::Relaxed) >= config.pool.max_client_conn {
                     // Over ELEF_MAX_CLIENT_CONN: reject by closing immediately, no
                     // ErrorResponse — the client never got far enough to expect one.
+                    metrics.clients_rejected_maxconn_total.fetch_add(1, Ordering::Relaxed);
                     drop(stream);
                     continue;
                 }
-                active.fetch_add(1, Ordering::Relaxed);
+                let now_active = active.fetch_add(1, Ordering::Relaxed) + 1;
+                metrics.clients_active.store(u64::from(now_active), Ordering::Relaxed);
+                metrics.clients_total.fetch_add(1, Ordering::Relaxed);
                 spawn_session(&mut sessions, stream, Arc::clone(&config), pool.clone());
             }
             // Reap finished sessions continuously (not just after shutdown) so the
@@ -80,7 +112,8 @@ pub async fn serve(
             // disabled instead of pending-forever-on-nothing when there's nothing to
             // reap, so it doesn't starve the other two branches in `select!`.
             Some(_result) = sessions.join_next(), if !sessions.is_empty() => {
-                active.fetch_sub(1, Ordering::Relaxed);
+                let now_active = active.fetch_sub(1, Ordering::Relaxed) - 1;
+                metrics.clients_active.store(u64::from(now_active), Ordering::Relaxed);
             }
         }
     }
@@ -90,9 +123,15 @@ pub async fn serve(
         "draining active client sessions"
     );
     while sessions.join_next().await.is_some() {
-        active.fetch_sub(1, Ordering::Relaxed);
+        let now_active = active.fetch_sub(1, Ordering::Relaxed) - 1;
+        metrics
+            .clients_active
+            .store(u64::from(now_active), Ordering::Relaxed);
     }
     info!("drained; exiting");
+
+    http_task.abort();
+    probe_task.abort();
     Ok(())
 }
 
