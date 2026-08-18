@@ -1,0 +1,60 @@
+[package]
+name = "elef-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+bytes = "1"
+
+[dependencies.elef-proto]
+path = ".."
+
+[[bin]]
+name = "decode_incremental"
+path = "fuzz_targets/decode_incremental.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "startup"
+path = "fuzz_targets/startup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backend"
+path = "fuzz_targets/backend.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frontend"
+path = "fuzz_targets/frontend.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rename_roundtrip"
+path = "fuzz_targets/rename_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seed_gen"
+path = "fuzz_targets/seed_gen.rs"
+test = false
+doc = false
+bench = false
