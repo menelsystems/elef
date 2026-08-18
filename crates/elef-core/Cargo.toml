@@ -13,6 +13,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 humantime = { workspace = true }
+rand = { workspace = true } # TODO(hoist to workspace): already a workspace dep, just wasn't wired into elef-core yet
 
 [lints]
 workspace = true

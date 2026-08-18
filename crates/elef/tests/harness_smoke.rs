@@ -92,8 +92,8 @@ async fn raw_conn_manual_startup_handshake_trust() {
 }
 
 /// A startup packet whose declared length doesn't match reality should not hang the
-/// server: postgres either closes the connection or sends an ErrorResponse, bounded by
-/// a timeout either way.
+/// server: postgres either closes the connection or sends an `ErrorResponse`, bounded
+/// by a timeout either way.
 #[tokio::test]
 async fn raw_conn_malformed_startup_length_does_not_hang() {
     init_tracing();
@@ -134,8 +134,10 @@ async fn raw_conn_malformed_startup_length_does_not_hang() {
             // "closed, did not hang".
             eprintln!("connection closed with io error (acceptable): {e}");
         }
-        Err(_elapsed) => {
-            panic!("server neither closed the connection nor responded within 10s")
+        // The timeout variant is deliberately the panicking arm: elapsing means the
+        // server hung, which is exactly what this test exists to rule out.
+        Err(elapsed) => {
+            panic!("server neither closed the connection nor responded within 10s: {elapsed}")
         }
     }
 }

@@ -1,5 +1,8 @@
 //! Pooling, session state machines, auth, and config for elef.
 
 pub mod config;
+pub mod pool;
+pub mod server;
+pub mod session;
 
 pub use config::Config;

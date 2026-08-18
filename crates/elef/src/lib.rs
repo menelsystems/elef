@@ -1,0 +1,112 @@
+//! Elef: kube-native `PostgreSQL` connection pooler.
+//!
+//! `main.rs` is a thin wrapper around [`run`]; integration tests drive
+//! [`serve`] directly against an already-bound listener so they can learn
+//! the ephemeral port elef picked.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use elef_core::config::Config;
+use elef_core::{pool, session};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tracing::{info, warn};
+
+/// Binds `config.listen_addr` and runs elef until `shutdown` sends `true`,
+/// then drains active client sessions before returning.
+///
+/// # Errors
+///
+/// Returns an error if the listener fails to bind.
+pub async fn run(config: Config, shutdown: watch::Receiver<bool>) -> std::io::Result<()> {
+    let listener = TcpListener::bind(config.listen_addr).await?;
+    serve(listener, config, shutdown).await
+}
+
+/// Runs elef's accept loop on an already-bound `listener` until `shutdown`
+/// sends `true`, then drains active client sessions before returning.
+///
+/// Split out from [`run`] so integration tests can bind an ephemeral port
+/// (`127.0.0.1:0`) themselves and learn the real port via
+/// `TcpListener::local_addr` before elef takes ownership of the socket.
+pub async fn serve(
+    listener: TcpListener,
+    config: Config,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let config = Arc::new(config);
+    let pool = pool::spawn(&config);
+    let local_addr = listener.local_addr()?;
+    info!(addr = %local_addr, "elef listening");
+
+    let active = Arc::new(AtomicU32::new(0));
+    let mut sessions = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                match changed {
+                    Ok(()) if *shutdown.borrow() => break,
+                    Ok(()) => {}
+                    Err(_closed) => break,
+                }
+            }
+            accepted = listener.accept() => {
+                let (stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!(error = %err, "accept failed");
+                        continue;
+                    }
+                };
+                if active.load(Ordering::Relaxed) >= config.pool.max_client_conn {
+                    // Over ELEF_MAX_CLIENT_CONN: reject by closing immediately, no
+                    // ErrorResponse — the client never got far enough to expect one.
+                    drop(stream);
+                    continue;
+                }
+                active.fetch_add(1, Ordering::Relaxed);
+                spawn_session(&mut sessions, stream, Arc::clone(&config), pool.clone());
+            }
+            // Reap finished sessions continuously (not just after shutdown) so the
+            // JoinSet doesn't accumulate every completed session's handle for the
+            // life of a long-running proxy. `active` is decremented here rather than
+            // inside the spawned task itself, so a panicking session still releases
+            // its slot (`join_next` yields `Some(Err(JoinError))` on panic, still
+            // counted). The `if !sessions.is_empty()` guard keeps this branch
+            // disabled instead of pending-forever-on-nothing when there's nothing to
+            // reap, so it doesn't starve the other two branches in `select!`.
+            Some(_result) = sessions.join_next(), if !sessions.is_empty() => {
+                active.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    info!(
+        active = active.load(Ordering::Relaxed),
+        "draining active client sessions"
+    );
+    while sessions.join_next().await.is_some() {
+        active.fetch_sub(1, Ordering::Relaxed);
+    }
+    info!("drained; exiting");
+    Ok(())
+}
+
+#[allow(
+    clippy::large_futures,
+    reason = "session::run's future is large (it holds the relay loop's frame buffers/decoders live); it's the top-level per-connection task future and gets heap-boxed by JoinSet::spawn regardless"
+)]
+fn spawn_session(
+    sessions: &mut JoinSet<()>,
+    stream: tokio::net::TcpStream,
+    config: Arc<Config>,
+    pool: pool::PoolHandle,
+) {
+    sessions.spawn(async move {
+        session::run(stream, config, pool).await;
+    });
+}
