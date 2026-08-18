@@ -22,7 +22,6 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tracing::{debug, info, instrument, warn};
 
@@ -65,13 +64,31 @@ enum SessionError {
 
 /// Runs one accepted client connection end-to-end. Never panics; every
 /// failure is logged and simply ends the task.
-#[instrument(skip_all, fields(peer = %stream.peer_addr().map(|a| a.to_string()).unwrap_or_default()))]
+///
+/// `stream` arrives already wrapped in [`ClientStream`] — [`ClientStream::Plain`]
+/// for a TCP accept, [`ClientStream::UnixPlain`] for a unix-domain socket
+/// accept (`ELEF_UNIX_SOCKET_DIR`) — and `peer_desc` is the caller's
+/// (`crates/elef/src/lib.rs`'s accept loop) description of the peer: a
+/// `SocketAddr` rendered as text for TCP, or the literal `"unix"` for a
+/// unix-domain socket, which has no `SocketAddr` to report. Taking both
+/// already resolved, rather than a bare `TcpStream` plus deriving the
+/// description from it, is what lets this one function serve both listeners
+/// without becoming generic over the transport.
+#[instrument(skip_all, fields(peer = %peer_desc))]
 #[allow(
     clippy::large_futures,
     reason = "this is the top-level per-connection task future (spawned once per client, already heap-boxed by the executor); boxing it again here would just move the same allocation around"
 )]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one bundle-of-context parameter would just move these same independent pieces \
+              one level down for no clarity gain; every caller (crates/elef/src/lib.rs's \
+              spawn_session) already spells them out individually — see the identical \
+              reasoning on run_inner just below"
+)]
 pub async fn run(
-    stream: TcpStream,
+    stream: ClientStream,
+    peer_desc: String,
     config: Arc<Config>,
     pool: PoolHandle,
     tls_acceptor: Option<Arc<TlsAcceptor>>,
@@ -81,6 +98,7 @@ pub async fn run(
 ) {
     match run_inner(
         stream,
+        &peer_desc,
         &config,
         &pool,
         tls_acceptor.as_deref(),
@@ -108,7 +126,8 @@ pub async fn run(
               every existing caller already spells them out individually (see `run`)"
 )]
 async fn run_inner(
-    stream: TcpStream,
+    stream: ClientStream,
+    peer_desc: &str,
     config: &Arc<Config>,
     pool: &PoolHandle,
     tls_acceptor: Option<&TlsAcceptor>,
@@ -162,10 +181,6 @@ async fn run_inner(
         return Ok(());
     }
 
-    let peer_addr = stream
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_default();
     let requested_user = params
         .iter()
         .find(|(k, _)| k == "user")
@@ -174,7 +189,7 @@ async fn run_inner(
         directory,
         requested_user,
         requested_db.to_string(),
-        peer_addr,
+        peer_desc.to_string(),
     );
 
     match config.pool.mode {
@@ -1184,12 +1199,19 @@ async fn receive_client_final(
 /// the startup packet, a decoder to keep using, and the parsed startup
 /// parameters.
 async fn login(
-    stream: TcpStream,
+    stream: ClientStream,
     config: &Config,
     tls_acceptor: Option<&TlsAcceptor>,
     cancel: &Arc<CancelRuntime>,
 ) -> Result<(ClientStream, BytesMut, Decoder, Vec<(String, String)>), SessionError> {
-    let mut stream = ClientStream::Plain(stream);
+    let mut stream = stream;
+    // TLS is not a thing over a unix-domain socket (`docs/DESIGN.md` §
+    // Lifecycle/Config — `ELEF_UNIX_SOCKET_DIR`): no network path to
+    // protect, and no postgres client ever offers `SSLRequest`/direct-TLS on
+    // one. `is_unix` short-circuits both sniff arms below to their
+    // `sslmode=disable`-equivalent behavior regardless of
+    // `ELEF_CLIENT_TLS_SSLMODE`, and the `require`-mode check further down.
+    let is_unix = stream.is_unix();
     let mut buf = BytesMut::new();
     let decoder = Decoder::default();
     let sslmode = config.tls_client.sslmode;
@@ -1199,23 +1221,32 @@ async fn login(
             read_more(&mut stream, &mut buf).await?;
         }
         match sniff(&buf) {
-            Sniff::TlsClientHello => match (sslmode, tls_acceptor) {
-                (ClientSslMode::Disable, _) | (_, None) => return Err(SessionError::Closed),
-                (_, Some(acceptor)) => {
-                    let prefix = buf.split();
-                    stream = stream.upgrade(acceptor, prefix).await?;
+            Sniff::TlsClientHello => {
+                if is_unix {
+                    return Err(SessionError::Closed);
                 }
-            },
-            Sniff::SslRequest => {
-                let _consumed = decoder.decode_untagged(&mut buf)?;
                 match (sslmode, tls_acceptor) {
-                    (ClientSslMode::Disable, _) | (_, None) => {
-                        stream.write_all(b"N").await?;
-                    }
+                    (ClientSslMode::Disable, _) | (_, None) => return Err(SessionError::Closed),
                     (_, Some(acceptor)) => {
-                        stream.write_all(b"S").await?;
                         let prefix = buf.split();
                         stream = stream.upgrade(acceptor, prefix).await?;
+                    }
+                }
+            }
+            Sniff::SslRequest => {
+                let _consumed = decoder.decode_untagged(&mut buf)?;
+                if is_unix {
+                    stream.write_all(b"N").await?;
+                } else {
+                    match (sslmode, tls_acceptor) {
+                        (ClientSslMode::Disable, _) | (_, None) => {
+                            stream.write_all(b"N").await?;
+                        }
+                        (_, Some(acceptor)) => {
+                            stream.write_all(b"S").await?;
+                            let prefix = buf.split();
+                            stream = stream.upgrade(acceptor, prefix).await?;
+                        }
                     }
                 }
             }
@@ -1260,8 +1291,15 @@ async fn login(
                 // `require` demands TLS actually happened before Startup — a client
                 // that skipped straight to a plaintext StartupMessage (never sent
                 // SSLRequest/a direct ClientHello) gets a clean rejection instead of
-                // being served in the clear (docs/DESIGN.md § TLS).
-                if sslmode == ClientSslMode::Require && matches!(stream, ClientStream::Plain(_)) {
+                // being served in the clear (docs/DESIGN.md § TLS). Never applies to a
+                // unix-domain socket connection: TLS is never available there (see the
+                // `is_unix` note above `login`'s sniff loop), so `require` can't mean
+                // "reject" for a transport it was never able to protect in the first
+                // place.
+                if !is_unix
+                    && sslmode == ClientSslMode::Require
+                    && matches!(stream, ClientStream::Plain(_))
+                {
                     write_error(&mut stream, "FATAL", "28000", "TLS required").await?;
                     return Err(SessionError::Closed);
                 }

@@ -32,6 +32,7 @@ use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::net::UnixStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::config::{ClientSslMode, ServerSslMode, ServerTlsCa, TlsClientConfig, TlsMinProtocol};
@@ -263,32 +264,41 @@ pub type ServerTlsStream = tokio_rustls::server::TlsStream<Prefixed<TcpStream>>;
 
 /// The client-accepting edge's transport: either still plaintext, or
 /// upgraded to TLS via `SSLRequest` or a direct-TLS `ClientHello`
-/// (`docs/DESIGN.md` § Protocol — direct-TLS sniffing).
+/// (`docs/DESIGN.md` § Protocol — direct-TLS sniffing), or a unix-domain
+/// socket connection (`ELEF_UNIX_SOCKET_DIR`).
 ///
 /// An enum rather than full genericity over `session.rs`/`server.rs`'s
 /// relay code — the alternative would infect every function signature
 /// between the listener and the relay loop with a transport type
 /// parameter for a distinction that's resolved once, at login time, and
 /// never changes again for the life of the connection.
+///
+/// TLS over a unix-domain socket is not a thing in the postgres world (no
+/// client ever asks for it, and there's no network path to protect) —
+/// [`Self::UnixPlain`] never upgrades to [`Self::Tls`]. `session.rs`'s
+/// `login()` answers `SSLRequest` with `'N'` unconditionally on this variant
+/// (regardless of `ELEF_CLIENT_TLS_SSLMODE`) and closes the connection on a
+/// direct-TLS `ClientHello` sniff, exactly like `sslmode=disable` on TCP —
+/// see [`Self::is_unix`].
 pub enum ClientStream {
-    /// No TLS: the raw accepted socket.
+    /// No TLS: the raw accepted TCP socket.
     Plain(TcpStream),
     /// Upgraded to TLS, either by `SSLRequest` or direct-TLS negotiation.
     Tls(Box<ServerTlsStream>),
+    /// A unix-domain socket connection (`ELEF_UNIX_SOCKET_DIR`). Always
+    /// plaintext — see the type's doc comment.
+    UnixPlain(UnixStream),
 }
 
 impl ClientStream {
-    /// The peer's socket address, for logging — delegates through to the
-    /// underlying `TcpStream` regardless of which variant this is.
-    ///
-    /// # Errors
-    ///
-    /// Returns whatever `TcpStream::peer_addr` returns.
-    pub fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
-        match self {
-            Self::Plain(tcp) => tcp.peer_addr(),
-            Self::Tls(tls) => tls.get_ref().0.inner.peer_addr(),
-        }
+    /// Whether this connection came in over a unix-domain socket rather
+    /// than TCP — `session.rs`'s `login()` uses this to skip TLS handling
+    /// entirely (see the type doc comment) and callers building a peer
+    /// description for tracing/`SHOW CLIENTS` use it the same way, since a
+    /// unix socket has no `SocketAddr` to report.
+    #[must_use]
+    pub fn is_unix(&self) -> bool {
+        matches!(self, Self::UnixPlain(_))
     }
 
     /// Upgrades a not-yet-TLS stream to TLS via `acceptor`, splicing
@@ -298,9 +308,11 @@ impl ClientStream {
     ///
     /// # Panics
     ///
-    /// Panics if `self` is already [`Self::Tls`] — every call site upgrades
+    /// Panics if `self` is not [`Self::Plain`] — every call site upgrades
     /// exactly once, right after `sniff()` decides TLS is in play and before
-    /// any other read/write happens on the connection.
+    /// any other read/write happens on the connection, and only ever on a
+    /// TCP connection (see [`Self::is_unix`] — `login()` never calls this on
+    /// a [`Self::UnixPlain`] stream).
     ///
     /// # Errors
     ///
@@ -311,7 +323,7 @@ impl ClientStream {
         prefix: BytesMut,
     ) -> io::Result<ClientStream> {
         let Self::Plain(tcp) = self else {
-            panic!("ClientStream::upgrade called on an already-upgraded stream");
+            panic!("ClientStream::upgrade called on a non-TCP or already-upgraded stream");
         };
         let prefixed = Prefixed::new(prefix, tcp);
         let tls = acceptor.accept(prefixed).await?;
@@ -328,6 +340,7 @@ impl AsyncRead for ClientStream {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::UnixPlain(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -341,6 +354,7 @@ impl AsyncWrite for ClientStream {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::UnixPlain(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -348,6 +362,7 @@ impl AsyncWrite for ClientStream {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::UnixPlain(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -355,6 +370,7 @@ impl AsyncWrite for ClientStream {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::UnixPlain(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
