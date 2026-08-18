@@ -13,21 +13,18 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-# TODO(hoist to workspace): only elef (the binary crate) speaks HTTP so far.
-hyper = { version = "1", features = ["http1", "server"] }
-http-body-util = "0.1"
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { workspace = true }
+http-body-util = { workspace = true }
+hyper-util = { workspace = true }
 
 [dev-dependencies]
 tokio-postgres = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }
-rustls = { workspace = true } # TODO(hoist to workspace): only e2e_tls.rs needs a client-side rustls config so far.
-rustls-pemfile = { workspace = true } # TODO(hoist to workspace): ditto.
-# TODO(hoist to workspace): dev-only, e2e_tls.rs generates test certs/CAs in-process.
-rcgen = "0.13"
-# TODO(hoist to workspace): dev-only, wires tokio-postgres's TLS hook to rustls for e2e_tls.rs.
-tokio-postgres-rustls = "0.13"
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rcgen = { workspace = true }
+tokio-postgres-rustls = { workspace = true }
 
 [lints]
 workspace = true

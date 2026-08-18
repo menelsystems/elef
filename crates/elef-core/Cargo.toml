@@ -13,7 +13,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 humantime = { workspace = true }
-rand = { workspace = true } # TODO(hoist to workspace): already a workspace dep, just wasn't wired into elef-core yet
+rand = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 md-5 = { workspace = true }
