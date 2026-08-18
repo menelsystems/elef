@@ -6,5 +6,6 @@ pub mod metrics;
 pub mod pool;
 pub mod server;
 pub mod session;
+pub mod tls;
 
 pub use config::Config;

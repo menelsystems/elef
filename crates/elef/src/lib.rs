@@ -10,10 +10,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use elef_core::config::Config;
 use elef_core::metrics::Metrics;
-use elef_core::{pool, session};
+use elef_core::tls::ServerTlsContext;
+use elef_core::{pool, session, tls};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 mod http;
@@ -42,10 +44,25 @@ pub async fn serve(
     config: Config,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    // Built once, at startup, and failed fast (never per-connection / per-dial) —
+    // docs/DESIGN.md § TLS: a bad ELEF_CLIENT_TLS_*/ELEF_SERVER_TLS_* setting is a
+    // config error, not something that should surface as a mysterious connection
+    // failure once elef is already listening.
+    let client_tls_acceptor = tls::build_client_acceptor(&config.tls_client)
+        .map_err(|err| std::io::Error::other(format!("client-edge TLS setup failed: {err}")))?;
+    let server_tls = Arc::new(
+        ServerTlsContext::build(
+            config.tls_server.sslmode,
+            &config.tls_server.ca,
+            config.tls_server.min_protocol,
+        )
+        .map_err(|err| std::io::Error::other(format!("server-edge TLS setup failed: {err}")))?,
+    );
+
     let config = Arc::new(config);
     let metrics = Metrics::new();
     let readiness = Readiness::new();
-    let pool = pool::spawn(&config, Arc::clone(&metrics));
+    let pool = pool::spawn(&config, Arc::clone(&metrics), server_tls);
     let local_addr = listener.local_addr()?;
     info!(addr = %local_addr, "elef listening");
 
@@ -101,7 +118,13 @@ pub async fn serve(
                 let now_active = active.fetch_add(1, Ordering::Relaxed) + 1;
                 metrics.clients_active.store(u64::from(now_active), Ordering::Relaxed);
                 metrics.clients_total.fetch_add(1, Ordering::Relaxed);
-                spawn_session(&mut sessions, stream, Arc::clone(&config), pool.clone());
+                spawn_session(
+                    &mut sessions,
+                    stream,
+                    Arc::clone(&config),
+                    pool.clone(),
+                    client_tls_acceptor.clone(),
+                );
             }
             // Reap finished sessions continuously (not just after shutdown) so the
             // JoinSet doesn't accumulate every completed session's handle for the
@@ -144,8 +167,9 @@ fn spawn_session(
     stream: tokio::net::TcpStream,
     config: Arc<Config>,
     pool: pool::PoolHandle,
+    tls_acceptor: Option<Arc<TlsAcceptor>>,
 ) {
     sessions.spawn(async move {
-        session::run(stream, config, pool).await;
+        session::run(stream, config, pool, tls_acceptor).await;
     });
 }

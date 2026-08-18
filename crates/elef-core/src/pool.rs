@@ -18,6 +18,7 @@ use tracing::{debug, error, instrument, warn};
 use crate::config::{Config, PoolConfig, ServerConfig, TimeoutConfig};
 use crate::metrics::Metrics;
 use crate::server::{ServerConn, ServerError};
+use crate::tls::ServerTlsContext;
 
 /// How many times [`Actor::spawn_dial`] retries a failed dial (connect or
 /// server-edge startup/auth) before giving up and reporting the error.
@@ -128,8 +129,13 @@ impl PoolHandle {
 /// connections are dialed immediately in the background. `metrics` is
 /// updated at every accounting transition the actor makes (see
 /// `docs/DESIGN.md` § Observability).
+///
+/// `tls` is the server-edge TLS material (`ELEF_SERVER_TLS_*`), built once
+/// at startup by the caller (`crates/elef/src/lib.rs`) so a bad
+/// `ELEF_SERVER_TLS_CA` file fails the process before it ever binds a
+/// listener, rather than surfacing as a per-dial error later.
 #[must_use]
-pub fn spawn(config: &Config, metrics: Arc<Metrics>) -> PoolHandle {
+pub fn spawn(config: &Config, metrics: Arc<Metrics>, tls: Arc<ServerTlsContext>) -> PoolHandle {
     let (tx, rx) = mpsc::channel(1024);
     let handle = PoolHandle {
         tx: tx.clone(),
@@ -140,6 +146,7 @@ pub fn spawn(config: &Config, metrics: Arc<Metrics>) -> PoolHandle {
         server_cfg: config.server.clone(),
         pool_cfg: config.pool.clone(),
         timeouts: config.timeouts.clone(),
+        tls,
         idle: VecDeque::new(),
         in_use: 0,
         inflight_dials: 0,
@@ -161,6 +168,7 @@ struct Actor {
     server_cfg: ServerConfig,
     pool_cfg: PoolConfig,
     timeouts: TimeoutConfig,
+    tls: Arc<ServerTlsContext>,
     idle: VecDeque<ServerConn>,
     in_use: u32,
     inflight_dials: u32,
@@ -373,9 +381,10 @@ impl Actor {
         let server_cfg = self.server_cfg.clone();
         let connect_timeout = self.timeouts.server_connect_timeout;
         let retry_delay = self.timeouts.server_login_retry;
+        let tls = Arc::clone(&self.tls);
         let self_tx = self.self_tx.clone();
         tokio::spawn(async move {
-            let result = dial_with_retry(&server_cfg, connect_timeout, retry_delay).await;
+            let result = dial_with_retry(&server_cfg, connect_timeout, retry_delay, &tls).await;
             let _ignored = self_tx.send(PoolMsg::Dialed { result, waiter }).await;
         });
     }
@@ -409,10 +418,11 @@ async fn dial_with_retry(
     server_cfg: &ServerConfig,
     connect_timeout: Duration,
     retry_delay: Duration,
+    tls: &ServerTlsContext,
 ) -> Result<ServerConn, ServerError> {
     let mut last_err = None;
     for attempt in 0..MAX_DIAL_ATTEMPTS {
-        match ServerConn::connect(server_cfg, connect_timeout).await {
+        match ServerConn::connect(server_cfg, connect_timeout, tls).await {
             Ok(conn) => return Ok(conn),
             Err(err) => {
                 warn!(attempt, error = %err, "server dial failed");

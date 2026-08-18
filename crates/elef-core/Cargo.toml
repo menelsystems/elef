@@ -20,6 +20,10 @@ md-5 = { workspace = true }
 pbkdf2 = { workspace = true, features = ["hmac"] }
 base64 = { workspace = true }
 stringprep = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+webpki-roots = { workspace = true }
 
 [lints]
 workspace = true

@@ -26,9 +26,11 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
 
 use crate::auth::{md5, scram};
-use crate::config::{AuthType, Config, PoolMode, StoredSecret};
+use crate::config::{AuthType, ClientSslMode, Config, PoolMode, StoredSecret};
 use crate::pool::PoolHandle;
 use crate::server::{LinkOutcome, ServerConn};
+use crate::tls::ClientStream;
+use tokio_rustls::TlsAcceptor;
 
 /// Errors that can end a client session before it reaches the relay phase.
 #[derive(Debug, Error)]
@@ -59,8 +61,13 @@ enum SessionError {
     clippy::large_futures,
     reason = "this is the top-level per-connection task future (spawned once per client, already heap-boxed by the executor); boxing it again here would just move the same allocation around"
 )]
-pub async fn run(stream: TcpStream, config: Arc<Config>, pool: PoolHandle) {
-    match run_inner(stream, &config, &pool).await {
+pub async fn run(
+    stream: TcpStream,
+    config: Arc<Config>,
+    pool: PoolHandle,
+    tls_acceptor: Option<Arc<TlsAcceptor>>,
+) {
+    match run_inner(stream, &config, &pool, tls_acceptor.as_deref()).await {
         Ok(()) => debug!("client session ended"),
         Err(SessionError::Closed) => debug!("client disconnected before completing startup"),
         Err(SessionError::LoginTimeout) => warn!("client login timed out"),
@@ -76,6 +83,7 @@ async fn run_inner(
     stream: TcpStream,
     config: &Config,
     pool: &PoolHandle,
+    tls_acceptor: Option<&TlsAcceptor>,
 ) -> Result<(), SessionError> {
     // ELEF_CLIENT_LOGIN_TIMEOUT bounds sniff+startup AND the auth exchange that
     // follows (waiting on a client's PasswordMessage is part of "logging in", not
@@ -84,7 +92,7 @@ async fn run_inner(
     // the second phase.
     let deadline = tokio::time::Instant::now() + config.timeouts.client_login_timeout;
 
-    let login_fut = login(stream, config);
+    let login_fut = login(stream, config, tls_acceptor);
     let (mut stream, mut buf, decoder, params) =
         match tokio::time::timeout_at(deadline, login_fut).await {
             Ok(result) => result?,
@@ -122,7 +130,7 @@ async fn run_inner(
     reason = "awaited exactly once per connection from run_inner(), already the top-level spawned task future — see the identical reasoning on run_inner"
 )]
 async fn run_session_mode(
-    mut stream: TcpStream,
+    mut stream: ClientStream,
     pool: &PoolHandle,
     mut buf: BytesMut,
 ) -> Result<(), SessionError> {
@@ -212,7 +220,7 @@ fn seed_desired_guc(
     reason = "awaited exactly once per connection from run_inner(), already the top-level spawned task future — see the identical reasoning on run_inner"
 )]
 async fn run_linked_per_transaction(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     config: &Config,
     pool: &PoolHandle,
     mut buf: BytesMut,
@@ -336,7 +344,7 @@ enum IdleWait {
 /// Reads (draining `buf` first, then the socket) until one complete frame
 /// is available, or the client sends `Terminate`, or the connection closes.
 async fn wait_for_client_frame(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
 ) -> Result<IdleWait, SessionError> {
@@ -372,7 +380,7 @@ async fn wait_for_client_frame(
 /// connection, if any, is checked straight back in unused rather than
 /// leaking the pool slot).
 async fn checkout_with_buffering(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     seed: &mut BytesMut,
     pool: &PoolHandle,
 ) -> Result<Option<ServerConn>, SessionError> {
@@ -419,7 +427,7 @@ async fn checkout_with_buffering(
 /// success, `Ok(Some(failure))` for a clean rejection the caller should
 /// report via `ErrorResponse`.
 async fn validate_and_authenticate(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
     config: &Config,
@@ -482,7 +490,7 @@ async fn validate_and_authenticate(
 /// `ReadyForQuery(Idle)` — the startup response a client expects, built from
 /// the real server connection now backing this session.
 async fn link_client(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     conn: &crate::server::ServerConn,
 ) -> Result<(), SessionError> {
     stream.write_all(&Authentication::Ok.encode()).await?;
@@ -539,7 +547,7 @@ impl AuthFailure {
 /// the caller should report via `ErrorResponse`, or `Err` on a transport
 /// failure.
 async fn authenticate_client(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
     config: &Config,
@@ -587,7 +595,7 @@ async fn authenticate_client(
 /// so that combination is a clean config-mismatch error rather than a
 /// silent failure — see `docs/DESIGN.md` § Auth.
 async fn authenticate_md5(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
     config: &Config,
@@ -649,7 +657,7 @@ async fn authenticate_md5(
 /// A `StoredSecret::Md5` cannot produce SCRAM keys (they aren't derivable
 /// from an md5 hash), so that combination is a clean config-mismatch error.
 async fn authenticate_scram(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
     config: &Config,
@@ -694,7 +702,7 @@ async fn authenticate_scram(
 /// the client's proof, and — only on success — sends
 /// `AuthenticationSASLFinal` carrying elef's own server signature.
 async fn run_scram_exchange(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
     verifier: &scram::Verifier,
@@ -764,7 +772,7 @@ async fn run_scram_exchange(
 /// under clippy's function-length lint; the two share `AuthFailure`
 /// construction rather than each inlining its own error handling.
 async fn receive_client_first(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
 ) -> Result<Result<scram::ClientFirst, AuthFailure>, SessionError> {
@@ -816,7 +824,7 @@ async fn receive_client_first(
 /// `client-final-message` whose nonce matches `server_first`'s. Split out
 /// of [`run_scram_exchange`] to stay under clippy's function-length lint.
 async fn receive_client_final(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
     server_first: &scram::ServerFirst,
@@ -855,23 +863,53 @@ async fn receive_client_final(
 }
 
 /// Sniffs and parses the client's startup phase: `SSLRequest`/`GSSENCRequest`
-/// rejection, `CancelRequest` drop, and finally the real `StartupMessage`.
-/// Returns the stream, any bytes already buffered past the startup packet,
-/// a decoder to keep using, and the parsed startup parameters.
+/// rejection or TLS upgrade, `CancelRequest` drop, and finally the real
+/// `StartupMessage` — see `docs/DESIGN.md` § TLS (client-side) and §
+/// Protocol ("Direct-TLS accept").
+///
+/// `tls_acceptor` is `None` iff `ELEF_CLIENT_TLS_SSLMODE=disable`; every
+/// other sslmode has one built at startup (`crates/elef/src/lib.rs` fails
+/// fast otherwise, before any connection is ever accepted).
+///
+/// Returns the (possibly now TLS) stream, any bytes already buffered past
+/// the startup packet, a decoder to keep using, and the parsed startup
+/// parameters.
 async fn login(
-    mut stream: TcpStream,
-    _config: &Config,
-) -> Result<(TcpStream, BytesMut, Decoder, Vec<(String, String)>), SessionError> {
+    stream: TcpStream,
+    config: &Config,
+    tls_acceptor: Option<&TlsAcceptor>,
+) -> Result<(ClientStream, BytesMut, Decoder, Vec<(String, String)>), SessionError> {
+    let mut stream = ClientStream::Plain(stream);
     let mut buf = BytesMut::new();
     let decoder = Decoder::default();
+    let sslmode = config.tls_client.sslmode;
 
     loop {
         while sniff(&buf) == Sniff::NeedMoreData {
             read_more(&mut stream, &mut buf).await?;
         }
         match sniff(&buf) {
-            Sniff::TlsClientHello => return Err(SessionError::Closed),
-            Sniff::SslRequest | Sniff::GssEncRequest => {
+            Sniff::TlsClientHello => match (sslmode, tls_acceptor) {
+                (ClientSslMode::Disable, _) | (_, None) => return Err(SessionError::Closed),
+                (_, Some(acceptor)) => {
+                    let prefix = buf.split();
+                    stream = stream.upgrade(acceptor, prefix).await?;
+                }
+            },
+            Sniff::SslRequest => {
+                let _consumed = decoder.decode_untagged(&mut buf)?;
+                match (sslmode, tls_acceptor) {
+                    (ClientSslMode::Disable, _) | (_, None) => {
+                        stream.write_all(b"N").await?;
+                    }
+                    (_, Some(acceptor)) => {
+                        stream.write_all(b"S").await?;
+                        let prefix = buf.split();
+                        stream = stream.upgrade(acceptor, prefix).await?;
+                    }
+                }
+            }
+            Sniff::GssEncRequest => {
                 let _consumed = decoder.decode_untagged(&mut buf)?;
                 stream.write_all(b"N").await?;
             }
@@ -885,6 +923,14 @@ async fn login(
                 return Err(SessionError::Closed);
             }
             Sniff::Startup => {
+                // `require` demands TLS actually happened before Startup — a client
+                // that skipped straight to a plaintext StartupMessage (never sent
+                // SSLRequest/a direct ClientHello) gets a clean rejection instead of
+                // being served in the clear (docs/DESIGN.md § TLS).
+                if sslmode == ClientSslMode::Require && matches!(stream, ClientStream::Plain(_)) {
+                    write_error(&mut stream, "FATAL", "28000", "TLS required").await?;
+                    return Err(SessionError::Closed);
+                }
                 let payload = read_untagged(&mut stream, &mut buf, &decoder).await?;
                 let packet = StartupPacket::parse(payload)?;
                 let StartupPacket::Startup { params, .. } = packet else {
@@ -897,7 +943,7 @@ async fn login(
     }
 }
 
-async fn read_more(stream: &mut TcpStream, buf: &mut BytesMut) -> Result<(), SessionError> {
+async fn read_more(stream: &mut ClientStream, buf: &mut BytesMut) -> Result<(), SessionError> {
     let mut chunk = [0u8; 4096];
     let n = stream.read(&mut chunk).await?;
     if n == 0 {
@@ -908,7 +954,7 @@ async fn read_more(stream: &mut TcpStream, buf: &mut BytesMut) -> Result<(), Ses
 }
 
 async fn read_untagged(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
 ) -> Result<Bytes, SessionError> {
@@ -921,7 +967,7 @@ async fn read_untagged(
 }
 
 async fn read_frame(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
 ) -> Result<Frame, SessionError> {
@@ -934,7 +980,7 @@ async fn read_frame(
 }
 
 async fn write_error(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     severity: &str,
     code: &str,
     message: &str,

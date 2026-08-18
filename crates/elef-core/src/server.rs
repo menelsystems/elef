@@ -28,6 +28,7 @@ use tracing::{debug, instrument, warn};
 
 use crate::auth::{md5, scram};
 use crate::config::{PoolMode, ServerConfig};
+use crate::tls::{ClientStream, ServerStream, ServerTlsContext};
 
 /// Errors dialing or driving a backend postgres connection.
 #[derive(Debug, Error)]
@@ -76,15 +77,25 @@ pub enum ServerError {
     /// mutual authentication to one-directional.
     #[error("postgres server's SCRAM server-signature did not verify")]
     ServerSignatureMismatch,
+    /// TLS negotiation with the backend failed: an unexpected byte in reply
+    /// to `SSLRequest`, a handshake error, or the backend answered `'N'`
+    /// while `ELEF_SERVER_TLS_SSLMODE` requires TLS to succeed.
+    #[error("TLS negotiation with postgres server failed: {reason}")]
+    TlsFailed {
+        /// What went wrong, for logging.
+        reason: String,
+    },
 }
 
 /// A live connection to the backend postgres server: the transport plus
 /// codec state and everything recorded during server-edge startup.
 ///
-/// Generic over the transport (`S`) so the session-mode relay loop can
-/// operate on it without `elef-core` depending on TLS types; every real
-/// caller uses the [`TcpStream`] default.
-pub struct ServerConn<S = TcpStream> {
+/// Generic over the transport (`S`), defaulted to [`ServerStream`] (plain
+/// TCP or TLS, decided once per connection at dial time — see
+/// `docs/DESIGN.md` § TLS, server-side) so every existing caller that
+/// spells this type as bare `ServerConn` (the pool actor included) gets TLS
+/// support for free without itself depending on TLS types.
+pub struct ServerConn<S = ServerStream> {
     stream: S,
     read_buf: BytesMut,
     decoder: Decoder,
@@ -111,27 +122,34 @@ pub struct ServerConn<S = TcpStream> {
     pub backend_key: Option<BackendKeyData>,
 }
 
-impl ServerConn<TcpStream> {
-    /// Dials `cfg`'s backend, performs the server-edge startup and auth
+impl ServerConn<ServerStream> {
+    /// Dials `cfg`'s backend, negotiates TLS per `tls` (`docs/DESIGN.md` §
+    /// TLS, server-side), performs the server-edge startup and auth
     /// exchange, and returns a connection parked at `ReadyForQuery`.
     ///
     /// # Errors
     ///
     /// Returns [`ServerError::ConnectTimeout`] if the TCP connect exceeds
-    /// `connect_timeout`, or any other variant if the startup/auth exchange
+    /// `connect_timeout`, [`ServerError::TlsFailed`] if TLS negotiation
+    /// fails or the backend can't/won't speak TLS while `tls.sslmode`
+    /// requires it, or any other variant if the startup/auth exchange
     /// fails.
-    #[instrument(skip(cfg), fields(host = %cfg.host, port = cfg.port, dbname = %cfg.dbname))]
+    #[instrument(skip(cfg, tls), fields(host = %cfg.host, port = cfg.port, dbname = %cfg.dbname))]
     pub async fn connect(
         cfg: &ServerConfig,
         connect_timeout: Duration,
+        tls: &ServerTlsContext,
     ) -> Result<Self, ServerError> {
-        let stream = tokio::time::timeout(
+        let tcp = tokio::time::timeout(
             connect_timeout,
             TcpStream::connect((cfg.host.as_str(), cfg.port)),
         )
         .await
         .map_err(|_elapsed| ServerError::ConnectTimeout)??;
-        stream.set_nodelay(true)?;
+        tcp.set_nodelay(true)?;
+
+        let stream = negotiate_tls(tcp, tls, &cfg.host).await?;
+
         let mut conn = ServerConn {
             stream,
             read_buf: BytesMut::new(),
@@ -164,7 +182,7 @@ impl ServerConn<TcpStream> {
     ///
     /// Every other frame is forwarded byte-for-byte, unparsed beyond its
     /// tag.
-    pub async fn relay(&mut self, client: &mut TcpStream) -> RelayOutcome {
+    pub async fn relay(&mut self, client: &mut ClientStream) -> RelayOutcome {
         if !self.read_buf.is_empty() {
             if let Err(err) = client.write_all(&self.read_buf).await {
                 return RelayOutcome::Io(err);
@@ -172,8 +190,13 @@ impl ServerConn<TcpStream> {
             self.read_buf.clear();
         }
 
-        let (mut client_r, mut client_w) = client.split();
-        let (mut server_r, mut server_w) = self.stream.split();
+        // `tokio::io::split` (rather than `TcpStream::split`, which is an inherent
+        // method only `TcpStream` has) is what makes this work for either transport
+        // variant of `ClientStream`/`ServerStream` — the blanket `AsyncRead`/
+        // `AsyncWrite` impls on `&mut T` let it split a borrow rather than needing
+        // to consume `client`/`self.stream` for the life of the relay.
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let (mut server_r, mut server_w) = tokio::io::split(&mut self.stream);
         let mut client_buf = BytesMut::new();
         let client_decoder = Decoder::default();
         let mut server_buf = BytesMut::new();
@@ -261,7 +284,7 @@ impl ServerConn<TcpStream> {
     /// poisoned-connection path the caller must run before reuse.
     pub async fn link(
         &mut self,
-        client: &mut TcpStream,
+        client: &mut ClientStream,
         mode: PoolMode,
         client_desired: &mut HashMap<String, String>,
         tracked: &HashSet<String>,
@@ -274,8 +297,8 @@ impl ServerConn<TcpStream> {
             self.read_buf.clear();
         }
 
-        let (mut client_r, mut client_w) = client.split();
-        let (mut server_r, mut server_w) = self.stream.split();
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let (mut server_r, mut server_w) = tokio::io::split(&mut self.stream);
         let mut client_buf = initial_client_bytes;
         let client_decoder = Decoder::default();
         let mut server_buf = BytesMut::new();
@@ -656,6 +679,58 @@ fn is_fatal(frame: &Frame) -> bool {
     match parse_error_response(frame.payload.clone()) {
         Ok(fields) => matches!(fields.severity(), Some("FATAL" | "PANIC")),
         Err(_parse_err) => false,
+    }
+}
+
+/// Negotiates TLS with the backend per `tls.sslmode` (`docs/DESIGN.md` §
+/// TLS, server-side): sends `SSLRequest`, reads the backend's one-byte
+/// reply, and on `'S'` performs the `rustls` client handshake. On `'N'`,
+/// falls back to plaintext unless `tls.is_required()` — matching real
+/// postgres `sslmode` semantics, where `allow`/`prefer` both tolerate a
+/// backend that doesn't speak TLS at all (`docs/DESIGN.md`'s build brief:
+/// "on 'N': disable/allow→continue plaintext, prefer→continue plaintext").
+/// A no-op (plain TCP, no `SSLRequest` sent) when `tls.sslmode` is
+/// `disable`.
+async fn negotiate_tls(
+    tcp: TcpStream,
+    tls: &ServerTlsContext,
+    host: &str,
+) -> Result<ServerStream, ServerError> {
+    let Some(connector) = tls.connector() else {
+        return Ok(ServerStream::Plain(tcp));
+    };
+
+    let mut tcp = tcp;
+    let request = StartupPacket::SslRequest.encode();
+    tcp.write_all(&request).await?;
+    let mut reply = [0u8; 1];
+    tcp.read_exact(&mut reply).await?;
+
+    match reply[0] {
+        b'S' => {
+            let server_name =
+                rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|err| {
+                    ServerError::TlsFailed {
+                        reason: format!("{host:?} is not a valid TLS server name: {err}"),
+                    }
+                })?;
+            let tls_stream = connector.connect(server_name, tcp).await.map_err(|err| {
+                ServerError::TlsFailed {
+                    reason: format!("handshake with postgres server failed: {err}"),
+                }
+            })?;
+            Ok(ServerStream::Tls(Box::new(tls_stream)))
+        }
+        b'N' if tls.is_required() => Err(ServerError::TlsFailed {
+            reason: format!(
+                "postgres server does not support TLS, but ELEF_SERVER_TLS_SSLMODE={:?} requires it",
+                tls.sslmode
+            ),
+        }),
+        b'N' => Ok(ServerStream::Plain(tcp)),
+        other => Err(ServerError::TlsFailed {
+            reason: format!("unexpected byte {other:#04x} in reply to SSLRequest"),
+        }),
     }
 }
 
