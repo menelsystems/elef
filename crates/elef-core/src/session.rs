@@ -23,11 +23,14 @@ use rand::{Rng, SeedableRng};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tracing::{debug, info, instrument, warn};
 
+use crate::admin::{self, AdminContext};
 use crate::auth::{md5, scram};
 use crate::cancel::{CancelRuntime, CancelSession};
 use crate::config::{AuthType, ClientSslMode, Config, PoolMode, StoredSecret};
+use crate::directory::{DirectoryEntry, SessionDirectory};
 use crate::pool::PoolHandle;
 use crate::server::{LinkOutcome, ServerConn};
 use crate::tls::ClientStream;
@@ -53,6 +56,11 @@ enum SessionError {
     /// A failure dialing or writing to the checked-out server connection.
     #[error("server connection error: {0}")]
     Server(#[from] crate::server::ServerError),
+    /// A failure inside an admin console session (`docs/DESIGN.md` § Admin
+    /// console) — routed here before normal `database` validation whenever
+    /// the requested database is the virtual `pgbouncer`/`elef` name.
+    #[error("admin console session error: {0}")]
+    Admin(#[from] crate::admin::AdminError),
 }
 
 /// Runs one accepted client connection end-to-end. Never panics; every
@@ -68,8 +76,20 @@ pub async fn run(
     pool: PoolHandle,
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     cancel: Arc<CancelRuntime>,
+    directory: Arc<SessionDirectory>,
+    admin_shutdown: watch::Sender<bool>,
 ) {
-    match run_inner(stream, &config, &pool, tls_acceptor.as_deref(), &cancel).await {
+    match run_inner(
+        stream,
+        &config,
+        &pool,
+        tls_acceptor.as_deref(),
+        &cancel,
+        &directory,
+        &admin_shutdown,
+    )
+    .await
+    {
         Ok(()) => debug!("client session ended"),
         Err(SessionError::Closed) => debug!("client disconnected before completing startup"),
         Err(SessionError::LoginTimeout) => warn!("client login timed out"),
@@ -81,12 +101,20 @@ pub async fn run(
     clippy::large_futures,
     reason = "state held live across the relay select loop (frame buffers/decoders on both sides) makes this future large regardless of how the surrounding code is split up; it's awaited exactly once per connection from run(), which is already the top-level spawned task"
 )]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one bundle-of-context parameter would just move these same independent pieces \
+              (config/pool/cancel/directory/admin_shutdown) one level down for no clarity gain; \
+              every existing caller already spells them out individually (see `run`)"
+)]
 async fn run_inner(
     stream: TcpStream,
-    config: &Config,
+    config: &Arc<Config>,
     pool: &PoolHandle,
     tls_acceptor: Option<&TlsAcceptor>,
     cancel: &Arc<CancelRuntime>,
+    directory: &Arc<SessionDirectory>,
+    admin_shutdown: &watch::Sender<bool>,
 ) -> Result<(), SessionError> {
     // ELEF_CLIENT_LOGIN_TIMEOUT bounds sniff+startup AND the auth exchange that
     // follows (waiting on a client's PasswordMessage is part of "logging in", not
@@ -102,6 +130,28 @@ async fn run_inner(
             Err(_elapsed) => return Err(SessionError::LoginTimeout),
         };
 
+    // Admin console routing (docs/DESIGN.md § Admin console): the virtual
+    // `pgbouncer`/`elef` database is intercepted *before* the normal
+    // database-name validation below, which would otherwise reject it as
+    // "database does not exist".
+    let requested_db = params
+        .iter()
+        .find(|(k, _)| k == "database")
+        .map_or("", |(_, v)| v.as_str());
+    if admin::is_admin_database(requested_db) {
+        return run_admin(
+            stream,
+            buf,
+            decoder,
+            &params,
+            config,
+            pool,
+            directory,
+            admin_shutdown,
+        )
+        .await;
+    }
+
     let auth_fut = validate_and_authenticate(&mut stream, &mut buf, &decoder, config, &params);
     let auth_result = match tokio::time::timeout_at(deadline, auth_fut).await {
         Ok(result) => result?,
@@ -112,12 +162,70 @@ async fn run_inner(
         return Ok(());
     }
 
+    let peer_addr = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    let requested_user = params
+        .iter()
+        .find(|(k, _)| k == "user")
+        .map_or_else(String::new, |(_, v)| v.clone());
+    let entry = SessionDirectory::register(
+        directory,
+        requested_user,
+        requested_db.to_string(),
+        peer_addr,
+    );
+
     match config.pool.mode {
-        PoolMode::Session => run_session_mode(stream, pool, buf, cancel).await,
+        PoolMode::Session => run_session_mode(stream, pool, buf, cancel, &entry).await,
         PoolMode::Transaction | PoolMode::Statement => {
-            run_linked_per_transaction(&mut stream, config, pool, buf, &params, cancel).await
+            run_linked_per_transaction(&mut stream, config, pool, buf, &params, cancel, &entry)
+                .await
         }
     }
+}
+
+/// Routes to the admin console (`docs/DESIGN.md` § Admin console): checks
+/// the `ELEF_ADMIN_USER`/`ELEF_ADMIN_PASSWORD` enabled-gate (a disabled
+/// admin console is a clean `28000` rejection, never a silent fallthrough
+/// to normal database validation), builds the [`AdminContext`], and hands
+/// off to [`admin::run`]. Split out of [`run_inner`] to stay under clippy's
+/// function-length lint.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is independent per-session context passed straight through from \
+              run_inner (see the identical reasoning there); bundling would just relocate them"
+)]
+async fn run_admin(
+    mut stream: ClientStream,
+    buf: BytesMut,
+    decoder: Decoder,
+    params: &[(String, String)],
+    config: &Arc<Config>,
+    pool: &PoolHandle,
+    directory: &Arc<SessionDirectory>,
+    admin_shutdown: &watch::Sender<bool>,
+) -> Result<(), SessionError> {
+    if !config.admin.enabled() {
+        write_error(
+            &mut stream,
+            "FATAL",
+            "28000",
+            "admin console is disabled; set ELEF_ADMIN_USER and ELEF_ADMIN_PASSWORD",
+        )
+        .await?;
+        return Ok(());
+    }
+    let ctx = AdminContext {
+        config: Arc::clone(config),
+        pool: pool.clone(),
+        directory: Arc::clone(directory),
+        shutdown: admin_shutdown.clone(),
+    };
+    admin::run(stream, buf, decoder, params, &ctx)
+        .await
+        .map_err(SessionError::from)
 }
 
 /// Session mode: one server connection checked out for the client
@@ -148,15 +256,25 @@ async fn run_session_mode(
     pool: &PoolHandle,
     mut buf: BytesMut,
     cancel: &Arc<CancelRuntime>,
+    entry: &DirectoryEntry,
 ) -> Result<(), SessionError> {
-    let mut conn = match pool.checkout().await {
-        Ok(conn) => conn,
-        Err(err) => {
-            let message = format!("could not obtain a server connection: {err}");
-            write_error(&mut stream, "FATAL", "53300", &message).await?;
-            return Ok(());
-        }
+    // KILL_CLIENT granularity (docs/DESIGN.md § Admin console; see the
+    // rustdoc on `crate::directory` for the full honesty note): while
+    // waiting on this checkout the client isn't linked to anything yet, so
+    // a kill fired now can take effect immediately rather than waiting for
+    // whatever the checkout eventually resolves to.
+    let mut conn = tokio::select! {
+        result = pool.checkout() => match result {
+            Ok(conn) => conn,
+            Err(err) => {
+                let message = format!("could not obtain a server connection: {err}");
+                write_error(&mut stream, "FATAL", "53300", &message).await?;
+                return Ok(());
+            }
+        },
+        () = entry.killed() => return Ok(()),
     };
+    entry.mark_linked();
 
     // Session mode links this one server connection for the client's entire
     // lifetime (docs/DESIGN.md § Pool modes — "session"), so the cancel target
@@ -245,6 +363,11 @@ fn seed_desired_guc(
     clippy::large_futures,
     reason = "awaited exactly once per connection from run_inner(), already the top-level spawned task future — see the identical reasoning on run_inner"
 )]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is genuinely independent per-session context (see the identical \
+              reasoning on run_inner); bundling would just relocate them"
+)]
 async fn run_linked_per_transaction(
     stream: &mut ClientStream,
     config: &Config,
@@ -252,6 +375,7 @@ async fn run_linked_per_transaction(
     mut buf: BytesMut,
     params: &[(String, String)],
     cancel: &Arc<CancelRuntime>,
+    entry: &DirectoryEntry,
 ) -> Result<(), SessionError> {
     let mode = config.pool.mode;
     let decoder = Decoder::default();
@@ -278,15 +402,20 @@ async fn run_linked_per_transaction(
     pool.checkin(conn, false).await;
 
     loop {
+        // Unlinked between transaction cycles: the natural point where a
+        // KILL_CLIENT fired at this session takes effect immediately (see
+        // the honesty note on `crate::directory`).
+        entry.mark_idle();
         let first = match wait_for_client_frame(
             stream,
             &mut buf,
             &decoder,
             config.timeouts.client_idle_timeout,
+            entry,
         )
         .await?
         {
-            IdleWait::Closed | IdleWait::Terminate => return Ok(()),
+            IdleWait::Closed | IdleWait::Terminate | IdleWait::Killed => return Ok(()),
             IdleWait::IdleTimeout => {
                 report_client_idle_timeout(stream, pool).await?;
                 return Ok(());
@@ -316,6 +445,7 @@ async fn run_linked_per_transaction(
         };
 
         info!("client linked to server connection");
+        entry.mark_linked();
         arm_cancel_target(&cancel_session, &conn);
         let link_timeouts = crate::server::LinkTimeouts {
             timeouts: &config.timeouts,
@@ -427,6 +557,11 @@ enum IdleWait {
     Closed,
     /// `ELEF_CLIENT_IDLE_TIMEOUT` elapsed before a complete frame arrived.
     IdleTimeout,
+    /// The admin console fired `KILL`/`KILL_CLIENT <id>` for this session
+    /// while it was unlinked (`docs/DESIGN.md` § Admin console) — the case
+    /// where a kill takes effect immediately (see `crate::directory`'s
+    /// honesty note).
+    Killed,
 }
 
 /// Reads (draining `buf` first, then the socket) until one complete frame
@@ -442,8 +577,9 @@ async fn wait_for_client_frame(
     buf: &mut BytesMut,
     decoder: &Decoder,
     idle_timeout: Option<std::time::Duration>,
+    entry: &DirectoryEntry,
 ) -> Result<IdleWait, SessionError> {
-    let wait = wait_for_client_frame_inner(stream, buf, decoder);
+    let wait = wait_for_client_frame_inner(stream, buf, decoder, entry);
     match idle_timeout {
         None => wait.await,
         Some(duration) => match tokio::time::timeout(duration, wait).await {
@@ -457,6 +593,7 @@ async fn wait_for_client_frame_inner(
     stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
+    entry: &DirectoryEntry,
 ) -> Result<IdleWait, SessionError> {
     loop {
         if let Some(frame) = decoder.decode(buf)? {
@@ -467,7 +604,10 @@ async fn wait_for_client_frame_inner(
             });
         }
         let mut chunk = [0u8; 4096];
-        let n = stream.read(&mut chunk).await?;
+        let n = tokio::select! {
+            result = stream.read(&mut chunk) => result?,
+            () = entry.killed() => return Ok(IdleWait::Killed),
+        };
         if n == 0 {
             return Ok(IdleWait::Closed);
         }

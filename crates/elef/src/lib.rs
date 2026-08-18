@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use elef_core::cancel::{CancelRegistry, CancelRuntime};
 use elef_core::config::Config;
+use elef_core::directory::SessionDirectory;
 use elef_core::metrics::Metrics;
 use elef_core::tls::ServerTlsContext;
 use elef_core::{pool, session, tls};
@@ -68,6 +69,20 @@ pub async fn serve(
     info!(addr = %local_addr, "elef listening");
 
     let cancel_runtime = build_cancel_runtime(&config, server_tls, local_addr);
+    let directory = SessionDirectory::new();
+
+    // A second, process-internal shutdown trigger the admin console's
+    // `SHUTDOWN`/`SHUTDOWN WAIT_FOR_CLIENTS`/`SHUTDOWN IMMEDIATE` can fire,
+    // merged into the same drain path as the external `shutdown` watch
+    // (signal handling, in `main.rs`) via the `select!` below — see
+    // `docs/DESIGN.md` § Admin console / § Lifecycle. Kept as its own local
+    // channel rather than threading a clone of the *external* `shutdown`
+    // sender in here: `serve()` is only ever handed the receiver half of
+    // that one (see the test-harness callers of `serve` that keep the
+    // sender to themselves), and `watch::Receiver` can't be turned back
+    // into a `Sender` for the same channel — this is the "smallest honest
+    // change" the milestone brief asked for.
+    let (admin_shutdown_tx, mut admin_shutdown_rx) = watch::channel(false);
 
     let http_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.http.port);
     let http_task = tokio::spawn(http::serve_http(
@@ -103,31 +118,27 @@ pub async fn serve(
                     }
                 }
             }
-            accepted = listener.accept() => {
-                let (stream, _peer) = match accepted {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        warn!(error = %err, "accept failed");
-                        continue;
-                    }
-                };
-                if active.load(Ordering::Relaxed) >= config.pool.max_client_conn {
-                    // Over ELEF_MAX_CLIENT_CONN: reject by closing immediately, no
-                    // ErrorResponse — the client never got far enough to expect one.
-                    metrics.clients_rejected_maxconn_total.fetch_add(1, Ordering::Relaxed);
-                    drop(stream);
-                    continue;
+            changed = admin_shutdown_rx.changed() => {
+                // Admin console SHUTDOWN (docs/DESIGN.md § Admin console): same
+                // drain sequence as an external SIGTERM (see the arm above), just
+                // triggered from inside the process instead of by a signal.
+                if changed.is_ok() && *admin_shutdown_rx.borrow() {
+                    readiness.set_draining();
+                    break;
                 }
-                let now_active = active.fetch_add(1, Ordering::Relaxed) + 1;
-                metrics.clients_active.store(u64::from(now_active), Ordering::Relaxed);
-                metrics.clients_total.fetch_add(1, Ordering::Relaxed);
-                spawn_session(
+            }
+            accepted = listener.accept() => {
+                accept_one(
+                    accepted,
                     &mut sessions,
-                    stream,
-                    Arc::clone(&config),
-                    pool.clone(),
-                    client_tls_acceptor.clone(),
-                    Arc::clone(&cancel_runtime),
+                    &active,
+                    &metrics,
+                    &config,
+                    &pool,
+                    client_tls_acceptor.as_ref(),
+                    &cancel_runtime,
+                    &directory,
+                    &admin_shutdown_tx,
                 );
             }
             // Reap finished sessions continuously (not just after shutdown) so the
@@ -184,9 +195,68 @@ fn build_cancel_runtime(
     })
 }
 
+/// Handles one `listener.accept()` result: rejects a failed accept or an
+/// over-`ELEF_MAX_CLIENT_CONN` connection, otherwise bumps the active-client
+/// accounting and spawns the session task. Split out of [`serve`]'s
+/// `select!` loop to stay under clippy's function-length lint.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a thin pass-through of serve()'s own loop-local state to accept one connection; \
+              every argument is genuinely independent and already exists as a local in serve()"
+)]
+fn accept_one(
+    accepted: std::io::Result<(tokio::net::TcpStream, SocketAddr)>,
+    sessions: &mut JoinSet<()>,
+    active: &Arc<AtomicU32>,
+    metrics: &Arc<Metrics>,
+    config: &Arc<Config>,
+    pool: &pool::PoolHandle,
+    client_tls_acceptor: Option<&Arc<TlsAcceptor>>,
+    cancel_runtime: &Arc<CancelRuntime>,
+    directory: &Arc<SessionDirectory>,
+    admin_shutdown_tx: &watch::Sender<bool>,
+) {
+    let (stream, _peer) = match accepted {
+        Ok(pair) => pair,
+        Err(err) => {
+            warn!(error = %err, "accept failed");
+            return;
+        }
+    };
+    if active.load(Ordering::Relaxed) >= config.pool.max_client_conn {
+        // Over ELEF_MAX_CLIENT_CONN: reject by closing immediately, no
+        // ErrorResponse — the client never got far enough to expect one.
+        metrics
+            .clients_rejected_maxconn_total
+            .fetch_add(1, Ordering::Relaxed);
+        drop(stream);
+        return;
+    }
+    let now_active = active.fetch_add(1, Ordering::Relaxed) + 1;
+    metrics
+        .clients_active
+        .store(u64::from(now_active), Ordering::Relaxed);
+    metrics.clients_total.fetch_add(1, Ordering::Relaxed);
+    spawn_session(
+        sessions,
+        stream,
+        Arc::clone(config),
+        pool.clone(),
+        client_tls_acceptor.cloned(),
+        Arc::clone(cancel_runtime),
+        Arc::clone(directory),
+        admin_shutdown_tx.clone(),
+    );
+}
+
 #[allow(
     clippy::large_futures,
     reason = "session::run's future is large (it holds the relay loop's frame buffers/decoders live); it's the top-level per-connection task future and gets heap-boxed by JoinSet::spawn regardless"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a thin pass-through to session::run's own parameter list (see the identical \
+              reasoning there); bundling here would just relocate the count, not reduce it"
 )]
 fn spawn_session(
     sessions: &mut JoinSet<()>,
@@ -195,8 +265,19 @@ fn spawn_session(
     pool: pool::PoolHandle,
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     cancel: Arc<CancelRuntime>,
+    directory: Arc<SessionDirectory>,
+    admin_shutdown: watch::Sender<bool>,
 ) {
     sessions.spawn(async move {
-        session::run(stream, config, pool, tls_acceptor, cancel).await;
+        session::run(
+            stream,
+            config,
+            pool,
+            tls_acceptor,
+            cancel,
+            directory,
+            admin_shutdown,
+        )
+        .await;
     });
 }

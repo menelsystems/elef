@@ -111,6 +111,52 @@ enum PoolMsg {
         result: Option<ServerConn>,
         waiter: CheckoutReply,
     },
+    /// Admin console `PAUSE`: stop delivering checkouts (they queue
+    /// instead), and resolve `done` once every in-flight use of a
+    /// connection has settled (`in_use == 0` and no reset/check in
+    /// flight — see [`Actor::check_pause_done`]).
+    Pause {
+        done: oneshot::Sender<()>,
+    },
+    /// Admin console `RESUME`: stop queuing, and retry every queued
+    /// checkout against the now-unpaused pool.
+    Resume,
+    /// Admin console `SHOW POOLS`/`SHOW STATS`-adjacent snapshot of the
+    /// actor's own accounting, taken synchronously on the actor's task so
+    /// it's exact (no gauge-staleness window).
+    SnapshotStats {
+        reply: oneshot::Sender<PoolSnapshot>,
+    },
+    /// Admin console `KILL`: gracefully close every idle connection.
+    /// Replies with how many were closed.
+    CloseIdle {
+        reply: oneshot::Sender<usize>,
+    },
+}
+
+/// A point-in-time snapshot of the pool actor's accounting, for the admin
+/// console's `SHOW POOLS`/`SHOW SERVERS`/`SHOW LISTS`. Taken synchronously
+/// on the actor's own task (via `PoolMsg::SnapshotStats`) rather than read
+/// from the gauges in [`crate::metrics::Metrics`], so it can never be
+/// momentarily stale between an accounting change and the next
+/// `Actor::sync_gauges` call.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PoolSnapshot {
+    /// Idle connections parked in the pool.
+    pub idle: u32,
+    /// Connections currently checked out.
+    pub in_use: u32,
+    /// Checkouts currently queued (includes checkouts queued because the
+    /// pool is paused).
+    pub waiting: u32,
+    /// Dials currently in flight.
+    pub inflight_dials: u32,
+    /// `server_reset_query` runs currently in flight.
+    pub inflight_resets: u32,
+    /// `server_check_delay` liveness probes currently in flight.
+    pub inflight_checks: u32,
+    /// Whether the pool is currently paused (`PAUSE` issued, no `RESUME` yet).
+    pub paused: bool,
 }
 
 /// Handle to a running pool actor. Cheaply [`Clone`], one per client
@@ -168,6 +214,55 @@ impl PoolHandle {
     pub fn metrics(&self) -> &Metrics {
         self.metrics.as_ref()
     }
+
+    /// Admin console `PAUSE`: stops the pool from delivering checkouts
+    /// (they queue instead of being handed a connection or triggering a
+    /// dial) and waits until every in-flight use of a connection has
+    /// settled (`docs/DESIGN.md` § Admin console). Returns once that's
+    /// true, or immediately if the actor is already gone.
+    pub async fn pause(&self) {
+        let (done_tx, done_rx) = oneshot::channel();
+        if self.tx.send(PoolMsg::Pause { done: done_tx }).await.is_ok() {
+            let _ignored = done_rx.await;
+        }
+    }
+
+    /// Admin console `RESUME`: stops queuing and retries every queued
+    /// checkout.
+    pub async fn resume(&self) {
+        let _ignored = self.tx.send(PoolMsg::Resume).await;
+    }
+
+    /// Admin console `SHOW POOLS`/`SHOW SERVERS`/`SHOW LISTS`: an exact,
+    /// synchronously-taken snapshot of the actor's accounting. Returns a
+    /// zeroed, unpaused snapshot if the actor is already gone.
+    pub async fn snapshot(&self) -> PoolSnapshot {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(PoolMsg::SnapshotStats { reply: reply_tx })
+            .await
+            .is_err()
+        {
+            return PoolSnapshot::default();
+        }
+        reply_rx.await.unwrap_or_default()
+    }
+
+    /// Admin console `KILL`: gracefully closes every idle connection.
+    /// Returns how many were closed (`0` if the actor is already gone).
+    pub async fn close_idle(&self) -> usize {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(PoolMsg::CloseIdle { reply: reply_tx })
+            .await
+            .is_err()
+        {
+            return 0;
+        }
+        reply_rx.await.unwrap_or(0)
+    }
 }
 
 /// Spawns the pool actor task and returns a handle to it. `min_pool_size`
@@ -198,6 +293,8 @@ pub fn spawn(config: &Config, metrics: Arc<Metrics>, tls: Arc<ServerTlsContext>)
         inflight_resets: 0,
         inflight_checks: 0,
         waiting: VecDeque::new(),
+        paused: false,
+        pause_waiters: Vec::new(),
         self_tx: tx,
         metrics,
     };
@@ -244,6 +341,14 @@ struct Actor {
     inflight_resets: u32,
     inflight_checks: u32,
     waiting: VecDeque<Waiter>,
+    /// `PAUSE`d: checkouts queue instead of being delivered/dialed. See
+    /// [`Self::handle_checkout`]/[`Self::handle_resume`].
+    paused: bool,
+    /// `PAUSE` callers currently waiting on the drain condition (see
+    /// [`Self::check_pause_done`]). Resolved either once that condition is
+    /// met, or immediately by [`Self::handle_resume`] if `RESUME` arrives
+    /// first.
+    pause_waiters: Vec<oneshot::Sender<()>>,
     self_tx: mpsc::Sender<PoolMsg>,
     metrics: Arc<Metrics>,
 }
@@ -283,6 +388,12 @@ impl Actor {
                         Some(PoolMsg::Dialed { result, waiter }) => self.handle_dialed(result, waiter),
                         Some(PoolMsg::ResetDone { result }) => self.handle_reset_done(result),
                         Some(PoolMsg::CheckDone { result, waiter }) => self.handle_check_done(result, waiter),
+                        Some(PoolMsg::Pause { done }) => self.handle_pause(done),
+                        Some(PoolMsg::Resume) => self.handle_resume(),
+                        Some(PoolMsg::SnapshotStats { reply }) => {
+                            let _ignored = reply.send(self.snapshot());
+                        }
+                        Some(PoolMsg::CloseIdle { reply }) => self.handle_close_idle(reply),
                         None => break,
                     }
                 }
@@ -294,6 +405,11 @@ impl Actor {
             // increments/decrements through every call site above — see the
             // struct-level doc on `Metrics` for why gauges are modeled this way.
             self.sync_gauges();
+            // Same reasoning as sync_gauges: cheaper and safer to just re-check the
+            // drain condition after every message than to thread a
+            // "did in_use/inflight_resets/inflight_checks just decrease?" signal
+            // through every call site that might decrease one of them.
+            self.check_pause_done();
         }
         debug!("pool actor shutting down: handle channel closed");
     }
@@ -418,6 +534,23 @@ impl Actor {
             // spawn a dial for someone who isn't listening anymore.
             return;
         }
+        if self.paused {
+            // Admin console PAUSE (docs/DESIGN.md § Admin console): queue rather
+            // than deliver/dial. RESUME (see `handle_resume`) retries every queued
+            // checkout against the unpaused pool.
+            self.waiting.push_back((Instant::now(), reply));
+            return;
+        }
+        self.retry_checkout(Instant::now(), reply);
+    }
+
+    /// The actual "try to satisfy this checkout right now" logic, shared by
+    /// [`Self::handle_checkout`] (a brand new request, not yet paused) and
+    /// [`Self::handle_resume`] (replaying every checkout that queued up
+    /// while paused, preserving each one's original `enqueued_at` so
+    /// [`Metrics::record_checkout_wait`] still reflects the *whole* wait,
+    /// pause included).
+    fn retry_checkout(&mut self, enqueued_at: Instant, reply: CheckoutReply) {
         if let Some(idle) = self.idle.pop_front() {
             if idle.idle_since.elapsed() > self.timeouts.server_check_delay {
                 // Not used recently enough to trust without asking — probe it off
@@ -427,9 +560,10 @@ impl Actor {
                 return;
             }
             if let Some(conn) = self.offer(reply, idle.conn) {
-                // `reply` closed in the tiny window between `is_closed()` above and
-                // `send()` inside `offer` — fall back to the general waiter-skipping
-                // path instead of leaking the slot `in_use` was about to count.
+                // `reply` closed in the tiny window between the caller's own
+                // `is_closed()` check and `send()` inside `offer` — fall back to
+                // the general waiter-skipping path instead of leaking the slot
+                // `in_use` was about to count.
                 self.deliver(conn);
             }
             return;
@@ -437,7 +571,82 @@ impl Actor {
         if self.total() < self.pool_cfg.pool_size {
             self.spawn_dial(Some(reply));
         } else {
-            self.waiting.push_back((Instant::now(), reply));
+            self.waiting.push_back((enqueued_at, reply));
+        }
+    }
+
+    /// Admin console `PAUSE`. A second `PAUSE` while already paused resolves
+    /// `done` immediately rather than re-waiting on the drain condition —
+    /// pausing is idempotent, and the caller shouldn't have to guess whether
+    /// its `PAUSE` was the first one to matter.
+    fn handle_pause(&mut self, done: oneshot::Sender<()>) {
+        if self.paused {
+            let _ignored = done.send(());
+            return;
+        }
+        self.paused = true;
+        self.pause_waiters.push(done);
+        self.check_pause_done();
+    }
+
+    /// Resolves every queued [`PoolMsg::Pause`] reply once the drain
+    /// condition it's waiting on is met: no connection currently checked
+    /// out, and no reset/liveness-check in flight (`docs/DESIGN.md` § Admin
+    /// console — `PAUSE` waits for `in_use == 0`). Deliberately excludes
+    /// `inflight_dials`: a dial in progress is for a connection nobody has
+    /// been handed yet, so it isn't part of what `PAUSE` needs quiesced.
+    /// Called unconditionally after every actor message (see the call site
+    /// in [`Self::run`]) rather than threaded through every place `in_use`/
+    /// `inflight_resets`/`inflight_checks` can decrease — same reasoning as
+    /// [`Self::sync_gauges`].
+    fn check_pause_done(&mut self) {
+        if self.paused && self.in_use == 0 && self.inflight_resets == 0 && self.inflight_checks == 0
+        {
+            for waiter in self.pause_waiters.drain(..) {
+                let _ignored = waiter.send(());
+            }
+        }
+    }
+
+    /// Admin console `RESUME`: stops queuing, resolves any still-pending
+    /// `PAUSE` callers (the drain they were waiting on no longer applies —
+    /// resuming cancels it), and retries every checkout that queued up
+    /// while paused against the now-unpaused pool.
+    fn handle_resume(&mut self) {
+        self.paused = false;
+        for waiter in self.pause_waiters.drain(..) {
+            let _ignored = waiter.send(());
+        }
+        let queued = std::mem::take(&mut self.waiting);
+        for (enqueued_at, reply) in queued {
+            if reply.is_closed() {
+                continue;
+            }
+            self.retry_checkout(enqueued_at, reply);
+        }
+    }
+
+    /// Admin console `KILL`: gracefully closes (see [`spawn_close_gracefully`])
+    /// every idle connection and reports how many.
+    fn handle_close_idle(&mut self, reply: oneshot::Sender<usize>) {
+        let count = self.idle.len();
+        while let Some(idle) = self.idle.pop_front() {
+            spawn_close_gracefully(idle.conn);
+        }
+        let _ignored = reply.send(count);
+    }
+
+    /// An exact, synchronously-taken snapshot of this actor's own
+    /// accounting — see [`PoolSnapshot`].
+    fn snapshot(&self) -> PoolSnapshot {
+        PoolSnapshot {
+            idle: u32::try_from(self.idle.len()).unwrap_or(u32::MAX),
+            in_use: self.in_use,
+            waiting: u32::try_from(self.waiting.len()).unwrap_or(u32::MAX),
+            inflight_dials: self.inflight_dials,
+            inflight_resets: self.inflight_resets,
+            inflight_checks: self.inflight_checks,
+            paused: self.paused,
         }
     }
 
