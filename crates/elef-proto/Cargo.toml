@@ -1,0 +1,15 @@
+[package]
+name = "elef-proto"
+description = "PostgreSQL wire protocol v3 codec (zero-I/O)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+memchr = { workspace = true }
+
+[lints]
+workspace = true

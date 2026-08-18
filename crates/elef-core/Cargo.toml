@@ -1,0 +1,18 @@
+[package]
+name = "elef-core"
+description = "Pooling, session state machines, auth, and config for elef"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+elef-proto = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+humantime = { workspace = true }
+
+[lints]
+workspace = true
