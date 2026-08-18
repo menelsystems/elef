@@ -9,7 +9,8 @@
 //! this edge (elef must always be able to compute a fresh response).
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use elef_proto::backend::{
@@ -27,7 +28,8 @@ use tokio::net::TcpStream;
 use tracing::{debug, instrument, warn};
 
 use crate::auth::{md5, scram};
-use crate::config::{PoolMode, ServerConfig};
+use crate::config::{PoolMode, ServerConfig, TimeoutConfig};
+use crate::metrics::Metrics;
 use crate::tls::{ClientStream, ServerStream, ServerTlsContext};
 
 /// Errors dialing or driving a backend postgres connection.
@@ -120,6 +122,12 @@ pub struct ServerConn<S = ServerStream> {
     /// The server's own cancel identity (kept for cancel support, not yet
     /// wired up).
     pub backend_key: Option<BackendKeyData>,
+    /// When this connection was dialed — what `server_lifetime` measures
+    /// against. Deliberately never reset by anything (not by
+    /// `server_reset_query`, not by a `server_check_delay` liveness probe):
+    /// `server_lifetime` bounds the physical connection's age, not how
+    /// recently it was useful.
+    pub created_at: Instant,
 }
 
 impl ServerConn<ServerStream> {
@@ -157,6 +165,7 @@ impl ServerConn<ServerStream> {
             params: HashMap::new(),
             pristine_params: HashMap::new(),
             backend_key: None,
+            created_at: Instant::now(),
         };
         conn.startup(cfg).await?;
         conn.pristine_params.clone_from(&conn.params);
@@ -282,6 +291,19 @@ impl ServerConn<ServerStream> {
     /// [`Self::relay`]; the difference is the mid-transaction distinction
     /// the internal `client_gone_outcome` helper makes for the
     /// poisoned-connection path the caller must run before reuse.
+    ///
+    /// `timeouts` arms and [`LinkTimeouts::metrics`] accounts for the four
+    /// client-facing deadlines this method enforces — see [`DeadlineSet`]
+    /// for how they're tracked and the struct-level docs on
+    /// `ELEF_TRANSACTION_TIMEOUT`/`ELEF_IDLE_TRANSACTION_TIMEOUT`/
+    /// `ELEF_QUERY_TIMEOUT` in `docs/DESIGN.md`'s config reference for what
+    /// each bounds. Any of the three firing ends the link the same way: an
+    /// `ErrorResponse` is sent to the client (this is the one case where
+    /// `link()` itself writes an error rather than just relaying), and
+    /// [`LinkOutcome::TimedOut`] tells the caller to treat the connection
+    /// as unsafe to reuse — a mid-something connection could in principle
+    /// be cancelled and rolled back instead of discarded outright, but that
+    /// refinement is left for later (see [`fire_timeout`]'s `TODO`).
     pub async fn link(
         &mut self,
         client: &mut ClientStream,
@@ -289,6 +311,7 @@ impl ServerConn<ServerStream> {
         client_desired: &mut HashMap<String, String>,
         tracked: &HashSet<String>,
         initial_client_bytes: BytesMut,
+        timeouts: LinkTimeouts<'_>,
     ) -> LinkOutcome {
         if !self.read_buf.is_empty() {
             if let Err(err) = client.write_all(&self.read_buf).await {
@@ -304,12 +327,14 @@ impl ServerConn<ServerStream> {
         let mut server_buf = BytesMut::new();
         let server_decoder = Decoder::default();
         let mut last_status = TxnStatus::Idle;
+        let mut deadlines = DeadlineSet::start(timeouts.timeouts);
 
         loop {
             tokio::select! {
                 result = read_next_frame(&mut client_r, &mut client_buf, &client_decoder) => {
                     match result {
                         Ok(Some(frame)) => {
+                            deadlines.on_client_frame(frame.tag, timeouts.timeouts);
                             match handle_client_frame(
                                 frame,
                                 &mut client_r,
@@ -322,6 +347,7 @@ impl ServerConn<ServerStream> {
                             .await
                             {
                                 Ok(ClientFrameOutcome::Continue) => {}
+                                Ok(ClientFrameOutcome::RejectedLocally) => deadlines.query = None,
                                 Ok(ClientFrameOutcome::Terminate) => return client_gone_outcome(last_status),
                                 Err(err) => return LinkOutcome::Io(err),
                             }
@@ -353,14 +379,168 @@ impl ServerConn<ServerStream> {
                                 Ok(ServerFrameOutcome::ServerGone) => return LinkOutcome::ServerGone,
                                 Err(err) => return LinkOutcome::Io(err),
                             }
+                            deadlines.on_server_frame(last_status, timeouts.timeouts);
                         }
                         Ok(None) => return LinkOutcome::ServerGone,
                         Err(err) => return LinkOutcome::Io(err),
                     }
                 }
+                () = wait_for(deadlines.transaction) => {
+                    return fire_timeout(
+                        &mut client_w,
+                        &timeouts.metrics.transaction_timeouts_total,
+                        "57014",
+                        "transaction timeout",
+                    ).await;
+                }
+                () = wait_for(deadlines.idle_transaction) => {
+                    return fire_timeout(
+                        &mut client_w,
+                        &timeouts.metrics.idle_transaction_timeouts_total,
+                        "25P03",
+                        "terminating connection due to idle-in-transaction timeout",
+                    ).await;
+                }
+                () = wait_for(deadlines.query) => {
+                    return fire_timeout(
+                        &mut client_w,
+                        &timeouts.metrics.query_timeouts_total,
+                        "57014",
+                        "canceling statement due to statement timeout",
+                    ).await;
+                }
             }
         }
     }
+}
+
+/// Bundles the two pieces [`ServerConn::link`] needs purely to enforce its
+/// client-facing timeouts — the configured durations and where to count a
+/// firing — into one argument instead of two, keeping `link()` under
+/// clippy's argument-count lint without inventing a name for what would
+/// otherwise be an unrelated-looking pair of references.
+#[derive(Clone, Copy)]
+pub struct LinkTimeouts<'a> {
+    /// Source of `ELEF_TRANSACTION_TIMEOUT`/`ELEF_IDLE_TRANSACTION_TIMEOUT`/
+    /// `ELEF_QUERY_TIMEOUT`.
+    pub timeouts: &'a TimeoutConfig,
+    /// Where `*_timeouts_total` counters are recorded.
+    pub metrics: &'a Metrics,
+}
+
+/// Records `counter`, sends the client a `FATAL` `ErrorResponse`
+/// (best-effort — the client is being disconnected either way), and
+/// returns [`LinkOutcome::TimedOut`] for the caller.
+///
+/// TODO(cancels): once cancel support lands, this should cancel the
+/// in-flight statement (or roll back an open transaction) instead of
+/// unconditionally discarding the connection — see [`LinkOutcome::TimedOut`].
+async fn fire_timeout<CW: AsyncWrite + Unpin>(
+    client_w: &mut CW,
+    counter: &AtomicU64,
+    code: &str,
+    message: &str,
+) -> LinkOutcome {
+    counter.fetch_add(1, Ordering::Relaxed);
+    write_timeout_error(client_w, code, message).await;
+    LinkOutcome::TimedOut
+}
+
+/// The set of client-facing per-link deadlines [`ServerConn::link`] arms
+/// and disarms as it observes client/server frames. Each field is `None`
+/// when that timeout is disabled (`ELEF_*_TIMEOUT` unset) or not currently
+/// armed; [`wait_for`] turns a field into a future that resolves at the
+/// deadline it holds, or never resolves at all for `None` — the standard
+/// "optional deadline" pattern (`tokio::time::sleep_until` behind an
+/// `Option`), so `link()`'s `select!` loop can await all three uniformly
+/// alongside the client/server read futures without special-casing whichever
+/// ones happen to be disabled.
+///
+/// Deliberately three independent fields rather than one "next deadline"
+/// value: each is armed/disarmed by different events (see the doc on
+/// [`ServerConn::link`]) and firing one must report the right
+/// `*_timeouts_total` counter and error message, so collapsing them would
+/// just push the "which one was it" question somewhere else.
+#[derive(Debug, Clone, Copy, Default)]
+struct DeadlineSet {
+    /// `ELEF_TRANSACTION_TIMEOUT`: armed once when the link starts, never
+    /// reset for the life of this transaction cycle.
+    transaction: Option<tokio::time::Instant>,
+    /// `ELEF_IDLE_TRANSACTION_TIMEOUT`: re-armed on every server frame while
+    /// `last_status != Idle`, disarmed on `Idle` or on the client's next
+    /// frame.
+    idle_transaction: Option<tokio::time::Instant>,
+    /// `ELEF_QUERY_TIMEOUT`: armed when a client frame is forwarded to the
+    /// server, disarmed at the next `ReadyForQuery`.
+    query: Option<tokio::time::Instant>,
+}
+
+impl DeadlineSet {
+    /// Arms `transaction` for the whole link (`ELEF_TRANSACTION_TIMEOUT`
+    /// bounds this transaction cycle's total duration from the moment the
+    /// client got linked to a server, not any particular wait within it);
+    /// the other two start disarmed.
+    fn start(timeouts: &TimeoutConfig) -> Self {
+        Self {
+            transaction: timeouts
+                .transaction_timeout
+                .map(|d| tokio::time::Instant::now() + d),
+            idle_transaction: None,
+            query: None,
+        }
+    }
+
+    /// Called after a client frame is read: the client is acting, not
+    /// thinking, so `idle_transaction` is disarmed until the next time the
+    /// server reports back mid-transaction; `query` is (re)armed unless the
+    /// frame is `Terminate` (nothing is forwarded for one of those).
+    fn on_client_frame(&mut self, tag: u8, timeouts: &TimeoutConfig) {
+        self.idle_transaction = None;
+        if tag != b'X' {
+            self.query = timeouts
+                .query_timeout
+                .map(|d| tokio::time::Instant::now() + d);
+        }
+    }
+
+    /// Called after a server frame is handled and `last_status` updated:
+    /// `query` bounds one query/`Sync` cycle, not the whole transaction, so
+    /// it's cleared at every server frame here regardless of status (the
+    /// caller only reaches this after a *complete* frame, and any complete
+    /// server frame means progress happened). `idle_transaction` is the
+    /// mirror image — "resets on every server frame" (re-armed here
+    /// unconditionally) but "only applies while `last_status != Idle`"
+    /// (armed to `None` otherwise) — bounding how long the client sits on a
+    /// server that has finished responding and is waiting on the client's
+    /// next statement.
+    fn on_server_frame(&mut self, last_status: TxnStatus, timeouts: &TimeoutConfig) {
+        self.query = None;
+        self.idle_transaction = if matches!(last_status, TxnStatus::Idle) {
+            None
+        } else {
+            timeouts
+                .idle_transaction_timeout
+                .map(|d| tokio::time::Instant::now() + d)
+        };
+    }
+}
+
+/// Resolves at `deadline`, or never resolves at all if `deadline` is
+/// `None`. See [`DeadlineSet`].
+async fn wait_for(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(instant) => tokio::time::sleep_until(instant).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Sends a `FATAL` `ErrorResponse` for one of [`ServerConn::link`]'s
+/// timeout arms. Best-effort: the client is about to be disconnected
+/// either way (see [`LinkOutcome::TimedOut`]), so a write failure here
+/// changes nothing about the outcome.
+async fn write_timeout_error<CW: AsyncWrite + Unpin>(client_w: &mut CW, code: &str, message: &str) {
+    let fields = ErrorFields::minimal("FATAL", code, message);
+    let _ignored = client_w.write_all(&encode_error_response(&fields)).await;
 }
 
 /// How a session-mode relay ended.
@@ -402,6 +582,11 @@ pub enum LinkOutcome {
     /// The server ended the connection (EOF or a `FATAL`/`PANIC`
     /// `ErrorResponse`) — not safe to reuse.
     ServerGone,
+    /// One of `ELEF_TRANSACTION_TIMEOUT`/`ELEF_IDLE_TRANSACTION_TIMEOUT`/
+    /// `ELEF_QUERY_TIMEOUT` fired. `link()` has already sent the client a
+    /// `FATAL` `ErrorResponse` and the connection's state mid-something is
+    /// unknown, so — like [`Self::ServerGone`] — it must not be reused.
+    TimedOut,
     /// An I/O error on either side. Treated the same as [`Self::ServerGone`].
     Io(std::io::Error),
 }
@@ -432,10 +617,14 @@ pub(crate) fn is_named_parse(frame: &Frame) -> bool {
 
 /// How [`handle_client_frame`] disposed of one client frame.
 enum ClientFrameOutcome {
-    /// Forwarded to the server, or a rejected named `Parse` was fully
-    /// handled in place (client already got its `ErrorResponse`); either
-    /// way the link stays open.
+    /// Forwarded to the server; the link stays open.
     Continue,
+    /// A rejected named `Parse` was fully handled in place — the client
+    /// already got its `ErrorResponse` and `ReadyForQuery` without anything
+    /// reaching the server. The link stays open, but distinct from
+    /// [`Self::Continue`] so the caller can disarm `ELEF_QUERY_TIMEOUT`:
+    /// nothing was actually sent to the server for that deadline to bound.
+    RejectedLocally,
     /// The client sent `Terminate` — the caller should end the link.
     Terminate,
 }
@@ -470,7 +659,7 @@ where
             current_status,
         )
         .await?;
-        return Ok(ClientFrameOutcome::Continue);
+        return Ok(ClientFrameOutcome::RejectedLocally);
     }
     write_frame(server_w, &frame).await?;
     Ok(ClientFrameOutcome::Continue)
@@ -960,6 +1149,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerConn<S> {
                 BackendMessage::ErrorResponse(fields) => {
                     return Err(ServerError::Rejected {
                         message: fields.message().unwrap_or("reset query failed").to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Runs `server_check_delay`'s liveness probe: a simple-protocol
+    /// `SELECT 1`, drained to `ReadyForQuery`. This is pgbouncer's default
+    /// `server_check_query` — unlike pgbouncer, elef does not make the query
+    /// itself configurable (deviation from pgbouncer noted in
+    /// `docs/DESIGN.md`'s config reference gap): a fixed, minimal probe is
+    /// enough to detect a dead connection, and a configurable query would
+    /// just be one more thing that could be malformed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Rejected`] if the server reports an error or
+    /// leaves the connection mid-transaction (shouldn't happen for a bare
+    /// `SELECT 1`, but treated the same as a dead connection either way) —
+    /// the caller should discard the connection rather than hand it out.
+    pub async fn check_alive(&mut self) -> Result<(), ServerError> {
+        let query = Query {
+            sql: "SELECT 1".to_string(),
+        };
+        self.write_bytes(&query.encode()).await?;
+        loop {
+            let frame = self.read_frame().await?;
+            match parse_backend(frame)? {
+                BackendMessage::ReadyForQuery(rfq) => {
+                    if rfq.status != TxnStatus::Idle {
+                        return Err(ServerError::Rejected {
+                            message: "server_check_delay probe left the connection mid-transaction"
+                                .to_string(),
+                        });
+                    }
+                    return Ok(());
+                }
+                BackendMessage::ErrorResponse(fields) => {
+                    return Err(ServerError::Rejected {
+                        message: fields
+                            .message()
+                            .unwrap_or("server_check_delay probe failed")
+                            .to_string(),
                     });
                 }
                 _ => {}

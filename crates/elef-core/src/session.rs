@@ -125,6 +125,17 @@ async fn run_inner(
 /// simpler path rather than folded in: session mode never needs GUC replay,
 /// the idle-between-transactions wait, or any of the release-point
 /// bookkeeping the transaction/statement path carries.
+///
+/// **Known limitation:** `ELEF_CLIENT_IDLE_TIMEOUT` is not enforced here.
+/// pgbouncer applies it to any idle client, session mode included, but
+/// doing that here would mean reaching into [`ServerConn::relay`]'s own
+/// select loop (the client half of a session-mode relay is a raw byte
+/// forward, not a decoded-frame wait like
+/// [`wait_for_client_frame`]) just to bound a knob whose main use case —
+/// reclaiming a pooled backend from a client that stopped sending
+/// anything — barely applies in session mode anyway, since the backend is
+/// pinned to this client regardless of how idle it is. Left as a gap
+/// rather than taking on that invasiveness for this milestone.
 #[allow(
     clippy::large_futures,
     reason = "awaited exactly once per connection from run_inner(), already the top-level spawned task future — see the identical reasoning on run_inner"
@@ -248,8 +259,19 @@ async fn run_linked_per_transaction(
     pool.checkin(conn, false).await;
 
     loop {
-        let first = match wait_for_client_frame(stream, &mut buf, &decoder).await? {
+        let first = match wait_for_client_frame(
+            stream,
+            &mut buf,
+            &decoder,
+            config.timeouts.client_idle_timeout,
+        )
+        .await?
+        {
             IdleWait::Closed | IdleWait::Terminate => return Ok(()),
+            IdleWait::IdleTimeout => {
+                report_client_idle_timeout(stream, pool).await?;
+                return Ok(());
+            }
             IdleWait::Frame(frame) => frame,
         };
         // Seed the link's client buffer with raw bytes, not decoded frames: `first`
@@ -265,29 +287,29 @@ async fn run_linked_per_transaction(
         first.encode_to(&mut seed);
         seed.unsplit(buf.split());
 
-        let Some(mut conn) = checkout_with_buffering(stream, &mut seed, pool).await? else {
-            // Either the pool reported an error (already written to the client) or
-            // the client vanished while we were waiting on the checkout (nothing left
-            // to report); either way there's no transaction cycle to run.
+        let Some(mut conn) =
+            checkout_and_prepare(stream, &mut seed, pool, &desired_guc, &tracked).await?
+        else {
+            // Either the pool/GUC-replay reported an error (already written to the
+            // client) or the client vanished while we were waiting on the checkout
+            // (nothing left to report); either way there's no transaction cycle to run.
             return Ok(());
         };
 
-        if let Err(err) = conn.replay_guc(&desired_guc, &tracked).await {
-            warn!(error = %err, "GUC replay failed; discarding pooled connection");
-            pool.conn_lost().await;
-            write_error(
-                stream,
-                "FATAL",
-                "08006",
-                "failed to prepare the pooled connection for this client",
-            )
-            .await?;
-            return Ok(());
-        }
-
         info!("client linked to server connection");
+        let link_timeouts = crate::server::LinkTimeouts {
+            timeouts: &config.timeouts,
+            metrics: pool.metrics(),
+        };
         match conn
-            .link(stream, mode, &mut desired_guc, &tracked, seed)
+            .link(
+                stream,
+                mode,
+                &mut desired_guc,
+                &tracked,
+                seed,
+                link_timeouts,
+            )
             .await
         {
             LinkOutcome::Released => {
@@ -321,6 +343,11 @@ async fn run_linked_per_transaction(
                 pool.conn_lost().await;
                 return Ok(());
             }
+            LinkOutcome::TimedOut => {
+                debug!("link torn down by a client-facing timeout; not returning it to the pool");
+                pool.conn_lost().await;
+                return Ok(());
+            }
             LinkOutcome::Io(err) => {
                 warn!(error = %err, "link io error; not returning the connection to the pool");
                 pool.conn_lost().await;
@@ -328,6 +355,26 @@ async fn run_linked_per_transaction(
             }
         }
     }
+}
+
+/// Records `client_idle_timeouts_total` and reports `ELEF_CLIENT_IDLE_TIMEOUT`
+/// to the client via `ErrorResponse` before the caller disconnects it.
+/// Split out of [`run_linked_per_transaction`] to stay under clippy's
+/// function-length lint.
+async fn report_client_idle_timeout(
+    stream: &mut ClientStream,
+    pool: &PoolHandle,
+) -> Result<(), SessionError> {
+    pool.metrics()
+        .client_idle_timeouts_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    write_error(
+        stream,
+        "FATAL",
+        "57014",
+        "terminating connection due to client idle timeout",
+    )
+    .await
 }
 
 /// The result of waiting for the next client frame while unlinked
@@ -339,11 +386,35 @@ enum IdleWait {
     Terminate,
     /// The client closed the socket while unlinked.
     Closed,
+    /// `ELEF_CLIENT_IDLE_TIMEOUT` elapsed before a complete frame arrived.
+    IdleTimeout,
 }
 
 /// Reads (draining `buf` first, then the socket) until one complete frame
-/// is available, or the client sends `Terminate`, or the connection closes.
+/// is available, or the client sends `Terminate`, or the connection closes,
+/// or `idle_timeout` elapses (`ELEF_CLIENT_IDLE_TIMEOUT`, `None` = disabled)
+/// — bounding how long a client may sit unlinked between transaction
+/// cycles without sending anything (`docs/DESIGN.md`'s config reference).
+/// The timeout wraps the whole wait rather than resetting per byte: a
+/// client trickling partial frames in slowly enough to always beat a
+/// per-byte reset would defeat the point of the knob.
 async fn wait_for_client_frame(
+    stream: &mut ClientStream,
+    buf: &mut BytesMut,
+    decoder: &Decoder,
+    idle_timeout: Option<std::time::Duration>,
+) -> Result<IdleWait, SessionError> {
+    let wait = wait_for_client_frame_inner(stream, buf, decoder);
+    match idle_timeout {
+        None => wait.await,
+        Some(duration) => match tokio::time::timeout(duration, wait).await {
+            Ok(result) => result,
+            Err(_elapsed) => Ok(IdleWait::IdleTimeout),
+        },
+    }
+}
+
+async fn wait_for_client_frame_inner(
     stream: &mut ClientStream,
     buf: &mut BytesMut,
     decoder: &Decoder,
@@ -420,6 +491,41 @@ async fn checkout_with_buffering(
             Ok(None)
         }
     }
+}
+
+/// Checks out a connection for the next transaction cycle (buffering
+/// further client bytes into `seed` while waiting — see
+/// [`checkout_with_buffering`]) and replays this client's GUCs onto it.
+/// Split out of [`run_linked_per_transaction`] to stay under clippy's
+/// function-length lint.
+///
+/// Returns `Ok(None)` after already handling every way this can end
+/// without a connection to link: a [`crate::pool::PoolError`] or a GUC-replay
+/// failure (both reported to the client via `ErrorResponse`), or the client
+/// vanishing mid-wait.
+async fn checkout_and_prepare(
+    stream: &mut ClientStream,
+    seed: &mut BytesMut,
+    pool: &PoolHandle,
+    desired_guc: &HashMap<String, String>,
+    tracked: &HashSet<String>,
+) -> Result<Option<ServerConn>, SessionError> {
+    let Some(mut conn) = checkout_with_buffering(stream, seed, pool).await? else {
+        return Ok(None);
+    };
+    if let Err(err) = conn.replay_guc(desired_guc, tracked).await {
+        warn!(error = %err, "GUC replay failed; discarding pooled connection");
+        pool.conn_lost().await;
+        write_error(
+            stream,
+            "FATAL",
+            "08006",
+            "failed to prepare the pooled connection for this client",
+        )
+        .await?;
+        return Ok(None);
+    }
+    Ok(Some(conn))
 }
 
 /// Validates the requested `database`/`user`/startup parameters against

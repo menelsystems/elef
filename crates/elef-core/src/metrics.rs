@@ -63,6 +63,26 @@ pub struct Metrics {
     /// `elef_checkout_wait_seconds_total`. See [`Self::render_prometheus`]
     /// for why this is a sum rather than a histogram.
     pub checkout_wait_micros_total: AtomicU64,
+    /// Idle connections closed for exceeding `ELEF_SERVER_LIFETIME`
+    /// (whether caught idle by the pool's maintenance tick or found
+    /// over-lifetime at checkin).
+    pub server_lifetime_closes_total: AtomicU64,
+    /// Idle connections closed for exceeding `ELEF_SERVER_IDLE_TIMEOUT`.
+    pub server_idle_closes_total: AtomicU64,
+    /// `ELEF_SERVER_CHECK_DELAY` liveness probes (`SELECT 1`) that failed or
+    /// timed out, discarding the connection.
+    pub server_check_failures_total: AtomicU64,
+    /// Checkouts torn down by `ELEF_QUERY_TIMEOUT`.
+    pub query_timeouts_total: AtomicU64,
+    /// Links torn down by `ELEF_TRANSACTION_TIMEOUT`.
+    pub transaction_timeouts_total: AtomicU64,
+    /// Links torn down by `ELEF_IDLE_TRANSACTION_TIMEOUT`.
+    pub idle_transaction_timeouts_total: AtomicU64,
+    /// Clients disconnected by `ELEF_CLIENT_IDLE_TIMEOUT` while unlinked.
+    pub client_idle_timeouts_total: AtomicU64,
+    /// Dials started beyond `ELEF_POOL_SIZE` to serve a waiter queued
+    /// longer than `ELEF_RESERVE_POOL_TIMEOUT` (`ELEF_RESERVE_POOL_SIZE`).
+    pub reserve_pool_dials_total: AtomicU64,
 }
 
 impl Metrics {
@@ -170,7 +190,7 @@ impl Metrics {
     /// `elef_checkout_wait_seconds_total`, which [`Self::render_prometheus`]
     /// renders separately since its value is a derived `f64`, not a raw
     /// `u64` load), in the order they render.
-    fn counter_table(&self) -> [(&'static str, &'static str, u64); 9] {
+    fn counter_table(&self) -> [(&'static str, &'static str, u64); 17] {
         [
             (
                 "elef_clients_total",
@@ -217,6 +237,46 @@ impl Metrics {
                 "Backend connections lost to an I/O error mid-use.",
                 self.servers_lost_total.load(Ordering::Relaxed),
             ),
+            (
+                "elef_server_lifetime_closes_total",
+                "Connections closed for exceeding ELEF_SERVER_LIFETIME.",
+                self.server_lifetime_closes_total.load(Ordering::Relaxed),
+            ),
+            (
+                "elef_server_idle_closes_total",
+                "Idle connections closed for exceeding ELEF_SERVER_IDLE_TIMEOUT.",
+                self.server_idle_closes_total.load(Ordering::Relaxed),
+            ),
+            (
+                "elef_server_check_failures_total",
+                "ELEF_SERVER_CHECK_DELAY liveness probes that failed or timed out.",
+                self.server_check_failures_total.load(Ordering::Relaxed),
+            ),
+            (
+                "elef_query_timeouts_total",
+                "Checkouts torn down by ELEF_QUERY_TIMEOUT.",
+                self.query_timeouts_total.load(Ordering::Relaxed),
+            ),
+            (
+                "elef_transaction_timeouts_total",
+                "Links torn down by ELEF_TRANSACTION_TIMEOUT.",
+                self.transaction_timeouts_total.load(Ordering::Relaxed),
+            ),
+            (
+                "elef_idle_transaction_timeouts_total",
+                "Links torn down by ELEF_IDLE_TRANSACTION_TIMEOUT.",
+                self.idle_transaction_timeouts_total.load(Ordering::Relaxed),
+            ),
+            (
+                "elef_client_idle_timeouts_total",
+                "Clients disconnected by ELEF_CLIENT_IDLE_TIMEOUT while unlinked.",
+                self.client_idle_timeouts_total.load(Ordering::Relaxed),
+            ),
+            (
+                "elef_reserve_pool_dials_total",
+                "Dials started beyond ELEF_POOL_SIZE via ELEF_RESERVE_POOL_SIZE.",
+                self.reserve_pool_dials_total.load(Ordering::Relaxed),
+            ),
         ]
     }
 }
@@ -227,6 +287,12 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "a flat list of stores plus one big literal string assertion; splitting it up \
+                  would just scatter the one thing this test needs to be legible — the full \
+                  exact rendered output — across multiple functions"
+    )]
     fn renders_known_state_exactly() {
         let m = Metrics::default();
         m.clients_active.store(3, Ordering::Relaxed);
@@ -246,6 +312,15 @@ mod tests {
         m.servers_lost_total.store(0, Ordering::Relaxed);
         m.checkout_wait_micros_total
             .store(2_500_000, Ordering::Relaxed);
+        m.server_lifetime_closes_total.store(0, Ordering::Relaxed);
+        m.server_idle_closes_total.store(0, Ordering::Relaxed);
+        m.server_check_failures_total.store(0, Ordering::Relaxed);
+        m.query_timeouts_total.store(0, Ordering::Relaxed);
+        m.transaction_timeouts_total.store(0, Ordering::Relaxed);
+        m.idle_transaction_timeouts_total
+            .store(0, Ordering::Relaxed);
+        m.client_idle_timeouts_total.store(0, Ordering::Relaxed);
+        m.reserve_pool_dials_total.store(0, Ordering::Relaxed);
 
         let expected = "\
 # HELP elef_clients_active Client connections currently accepted.
@@ -293,6 +368,30 @@ elef_reset_failures_total 0
 # HELP elef_servers_lost_total Backend connections lost to an I/O error mid-use.
 # TYPE elef_servers_lost_total counter
 elef_servers_lost_total 0
+# HELP elef_server_lifetime_closes_total Connections closed for exceeding ELEF_SERVER_LIFETIME.
+# TYPE elef_server_lifetime_closes_total counter
+elef_server_lifetime_closes_total 0
+# HELP elef_server_idle_closes_total Idle connections closed for exceeding ELEF_SERVER_IDLE_TIMEOUT.
+# TYPE elef_server_idle_closes_total counter
+elef_server_idle_closes_total 0
+# HELP elef_server_check_failures_total ELEF_SERVER_CHECK_DELAY liveness probes that failed or timed out.
+# TYPE elef_server_check_failures_total counter
+elef_server_check_failures_total 0
+# HELP elef_query_timeouts_total Checkouts torn down by ELEF_QUERY_TIMEOUT.
+# TYPE elef_query_timeouts_total counter
+elef_query_timeouts_total 0
+# HELP elef_transaction_timeouts_total Links torn down by ELEF_TRANSACTION_TIMEOUT.
+# TYPE elef_transaction_timeouts_total counter
+elef_transaction_timeouts_total 0
+# HELP elef_idle_transaction_timeouts_total Links torn down by ELEF_IDLE_TRANSACTION_TIMEOUT.
+# TYPE elef_idle_transaction_timeouts_total counter
+elef_idle_transaction_timeouts_total 0
+# HELP elef_client_idle_timeouts_total Clients disconnected by ELEF_CLIENT_IDLE_TIMEOUT while unlinked.
+# TYPE elef_client_idle_timeouts_total counter
+elef_client_idle_timeouts_total 0
+# HELP elef_reserve_pool_dials_total Dials started beyond ELEF_POOL_SIZE via ELEF_RESERVE_POOL_SIZE.
+# TYPE elef_reserve_pool_dials_total counter
+elef_reserve_pool_dials_total 0
 # HELP elef_checkout_wait_seconds_total Sum of time spent waiting for a checkout; divide by elef_checkouts_total for the average (no histogram yet).
 # TYPE elef_checkout_wait_seconds_total counter
 elef_checkout_wait_seconds_total 2.5
