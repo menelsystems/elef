@@ -26,6 +26,18 @@ const GSSENC_REQUEST_CODE: i32 = (1234 << 16) | 5680;
     reason = "these values are documented in decimal (1234, 5678-5680) by postgres itself"
 )]
 const CANCEL_REQUEST_CODE: i32 = (1234 << 16) | 5678;
+/// Elef's own request code for a cancel already broadcast by a peer replica
+/// (`docs/DESIGN.md` § Cancels — multi-replica broadcast). Not a postgres
+/// wire-protocol code at all: `(1234, 5690)` sits adjacent to postgres's own
+/// reserved trio (`CancelRequest` 5678, `SSLRequest` 5679, `GSSENCRequest`
+/// 5680) but is never assigned by postgres itself, so it can never collide
+/// with a real client's startup packet. Elef-to-elef only — a real postgres
+/// client never sends this.
+#[allow(
+    clippy::decimal_bitwise_operands,
+    reason = "chosen to sit next to postgres's own decimal-documented 1234/567x codes"
+)]
+const FORWARDED_CANCEL_REQUEST_CODE: i32 = (1234 << 16) | 5690;
 
 /// The parsed contents of the client's first (untagged) packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +65,19 @@ pub enum StartupPacket {
         /// handed out in `BackendKeyData`.
         key: i32,
     },
+    /// A `CancelRequest` a peer elef replica already tried to satisfy
+    /// locally and couldn't (the fabricated key wasn't one of its own
+    /// clients) — forwarded here in case *this* replica owns it
+    /// (`docs/DESIGN.md` § Cancels). Elef-internal only, never sent by a
+    /// real postgres client. The receiving replica must look this up
+    /// locally and either execute it or drop it — never forward it again,
+    /// which is what keeps the broadcast loop-free.
+    ForwardedCancelRequest {
+        /// The fabricated backend process ID to cancel.
+        pid: i32,
+        /// The fabricated secret key that authorizes the cancel.
+        key: i32,
+    },
 }
 
 impl StartupPacket {
@@ -77,6 +102,9 @@ impl StartupPacket {
             Self::SslRequest => encode_ssl_request(),
             Self::GssEncRequest => encode_gssenc_request(),
             Self::CancelRequest { pid, key } => encode_cancel_request(*pid, *key),
+            Self::ForwardedCancelRequest { pid, key } => {
+                encode_forwarded_cancel_request(*pid, *key)
+            }
         }
     }
 }
@@ -116,6 +144,11 @@ fn parse_startup_body(input: &[u8]) -> IResult<&[u8], StartupPacket, ProtoError>
             let (input, pid) = be_i32(input)?;
             let (input, key) = be_i32(input)?;
             Ok((input, StartupPacket::CancelRequest { pid, key }))
+        }
+        FORWARDED_CANCEL_REQUEST_CODE => {
+            let (input, pid) = be_i32(input)?;
+            let (input, key) = be_i32(input)?;
+            Ok((input, StartupPacket::ForwardedCancelRequest { pid, key }))
         }
         _ => {
             #[allow(
@@ -176,6 +209,17 @@ pub fn encode_cancel_request(pid: i32, key: i32) -> BytesMut {
     })
 }
 
+/// Builds a `ForwardedCancelRequest` packet (elef-internal — see
+/// [`StartupPacket::ForwardedCancelRequest`]).
+#[must_use]
+pub fn encode_forwarded_cancel_request(pid: i32, key: i32) -> BytesMut {
+    build_untagged(|buf| {
+        buf.put_i32(FORWARDED_CANCEL_REQUEST_CODE);
+        buf.put_i32(pid);
+        buf.put_i32(key);
+    })
+}
+
 /// The outcome of sniffing the first bytes of a new connection, before any
 /// framing has been established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +234,9 @@ pub enum Sniff {
     GssEncRequest,
     /// This is a `CancelRequest` packet.
     CancelRequest,
+    /// This is a `ForwardedCancelRequest` packet (elef-internal — see
+    /// [`StartupPacket::ForwardedCancelRequest`]).
+    ForwardedCancelRequest,
     /// This is a plain `StartupMessage`.
     Startup,
     /// Not enough bytes were provided yet to make a determination; the
@@ -199,9 +246,10 @@ pub enum Sniff {
 
 /// Classifies the first bytes of a new connection without consuming them.
 ///
-/// Distinguishing `SSLRequest`/`GSSENCRequest`/`CancelRequest`/plain
-/// `Startup` requires seeing the first 8 bytes (length + code); a direct
-/// TLS `ClientHello` is recognized from its first byte alone.
+/// Distinguishing `SSLRequest`/`GSSENCRequest`/`CancelRequest`/
+/// `ForwardedCancelRequest`/plain `Startup` requires seeing the first 8
+/// bytes (length + code); a direct TLS `ClientHello` is recognized from its
+/// first byte alone.
 #[must_use]
 pub fn sniff(buf: &[u8]) -> Sniff {
     let Some(&first) = buf.first() else {
@@ -218,6 +266,7 @@ pub fn sniff(buf: &[u8]) -> Sniff {
         SSL_REQUEST_CODE => Sniff::SslRequest,
         GSSENC_REQUEST_CODE => Sniff::GssEncRequest,
         CANCEL_REQUEST_CODE => Sniff::CancelRequest,
+        FORWARDED_CANCEL_REQUEST_CODE => Sniff::ForwardedCancelRequest,
         _ => Sniff::Startup,
     }
 }
@@ -360,6 +409,39 @@ mod tests {
     }
 
     #[test]
+    fn parses_forwarded_cancel_request() {
+        let mut body = BytesMut::new();
+        body.put_i32(FORWARDED_CANCEL_REQUEST_CODE);
+        body.put_i32(4242);
+        body.put_i32(99_999);
+        assert_eq!(
+            StartupPacket::parse(body.freeze()).unwrap(),
+            StartupPacket::ForwardedCancelRequest {
+                pid: 4242,
+                key: 99_999,
+            }
+        );
+    }
+
+    #[test]
+    fn forwarded_cancel_request_roundtrips_through_encode() {
+        let original = StartupPacket::ForwardedCancelRequest { pid: 123, key: 456 };
+        let mut wire = original.encode();
+        wire.advance(4);
+        let reparsed = StartupPacket::parse(wire.freeze()).unwrap();
+        assert_eq!(original, reparsed);
+    }
+
+    #[test]
+    fn forwarded_cancel_request_code_never_collides_with_reserved_codes() {
+        // docs/DESIGN.md § Cancels: the forwarded-marker code must never be
+        // mistaken for CancelRequest/SSLRequest/GSSENCRequest.
+        assert_ne!(FORWARDED_CANCEL_REQUEST_CODE, CANCEL_REQUEST_CODE);
+        assert_ne!(FORWARDED_CANCEL_REQUEST_CODE, SSL_REQUEST_CODE);
+        assert_ne!(FORWARDED_CANCEL_REQUEST_CODE, GSSENC_REQUEST_CODE);
+    }
+
+    #[test]
     fn unterminated_params_is_malformed() {
         let mut body = BytesMut::new();
         body.put_i32(196_608);
@@ -403,6 +485,14 @@ mod tests {
         buf.put_i32(16);
         buf.put_i32(CANCEL_REQUEST_CODE);
         assert_eq!(sniff(&buf), Sniff::CancelRequest);
+    }
+
+    #[test]
+    fn sniff_exactly_eight_bytes_forwarded_cancel_request() {
+        let mut buf = BytesMut::new();
+        buf.put_i32(16);
+        buf.put_i32(FORWARDED_CANCEL_REQUEST_CODE);
+        assert_eq!(sniff(&buf), Sniff::ForwardedCancelRequest);
     }
 
     #[test]

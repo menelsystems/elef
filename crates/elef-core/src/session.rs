@@ -26,6 +26,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
 
 use crate::auth::{md5, scram};
+use crate::cancel::{CancelRuntime, CancelSession};
 use crate::config::{AuthType, ClientSslMode, Config, PoolMode, StoredSecret};
 use crate::pool::PoolHandle;
 use crate::server::{LinkOutcome, ServerConn};
@@ -66,8 +67,9 @@ pub async fn run(
     config: Arc<Config>,
     pool: PoolHandle,
     tls_acceptor: Option<Arc<TlsAcceptor>>,
+    cancel: Arc<CancelRuntime>,
 ) {
-    match run_inner(stream, &config, &pool, tls_acceptor.as_deref()).await {
+    match run_inner(stream, &config, &pool, tls_acceptor.as_deref(), &cancel).await {
         Ok(()) => debug!("client session ended"),
         Err(SessionError::Closed) => debug!("client disconnected before completing startup"),
         Err(SessionError::LoginTimeout) => warn!("client login timed out"),
@@ -84,6 +86,7 @@ async fn run_inner(
     config: &Config,
     pool: &PoolHandle,
     tls_acceptor: Option<&TlsAcceptor>,
+    cancel: &Arc<CancelRuntime>,
 ) -> Result<(), SessionError> {
     // ELEF_CLIENT_LOGIN_TIMEOUT bounds sniff+startup AND the auth exchange that
     // follows (waiting on a client's PasswordMessage is part of "logging in", not
@@ -92,7 +95,7 @@ async fn run_inner(
     // the second phase.
     let deadline = tokio::time::Instant::now() + config.timeouts.client_login_timeout;
 
-    let login_fut = login(stream, config, tls_acceptor);
+    let login_fut = login(stream, config, tls_acceptor, cancel);
     let (mut stream, mut buf, decoder, params) =
         match tokio::time::timeout_at(deadline, login_fut).await {
             Ok(result) => result?,
@@ -110,9 +113,9 @@ async fn run_inner(
     }
 
     match config.pool.mode {
-        PoolMode::Session => run_session_mode(stream, pool, buf).await,
+        PoolMode::Session => run_session_mode(stream, pool, buf, cancel).await,
         PoolMode::Transaction | PoolMode::Statement => {
-            run_linked_per_transaction(&mut stream, config, pool, buf, &params).await
+            run_linked_per_transaction(&mut stream, config, pool, buf, &params, cancel).await
         }
     }
 }
@@ -144,6 +147,7 @@ async fn run_session_mode(
     mut stream: ClientStream,
     pool: &PoolHandle,
     mut buf: BytesMut,
+    cancel: &Arc<CancelRuntime>,
 ) -> Result<(), SessionError> {
     let mut conn = match pool.checkout().await {
         Ok(conn) => conn,
@@ -154,7 +158,18 @@ async fn run_session_mode(
         }
     };
 
-    link_client(&mut stream, &conn).await?;
+    // Session mode links this one server connection for the client's entire
+    // lifetime (docs/DESIGN.md § Pool modes — "session"), so the cancel target
+    // is set once here and never cleared until the guard drops at session end.
+    let (cancel_session, fabricated) = CancelSession::register(Arc::clone(&cancel.registry));
+    if let Some(target) = conn.backend_key {
+        cancel_session.link(target);
+    } else {
+        warn!(
+            "server connection reported no BackendKeyData; cancel support unavailable for this session"
+        );
+    }
+    link_client(&mut stream, &conn, fabricated).await?;
 
     if !buf.is_empty() {
         conn.write_bytes(&buf).await?;
@@ -236,6 +251,7 @@ async fn run_linked_per_transaction(
     pool: &PoolHandle,
     mut buf: BytesMut,
     params: &[(String, String)],
+    cancel: &Arc<CancelRuntime>,
 ) -> Result<(), SessionError> {
     let mode = config.pool.mode;
     let decoder = Decoder::default();
@@ -255,7 +271,10 @@ async fn run_linked_per_transaction(
     let Some(conn) = checkout_with_buffering(stream, &mut buf, pool).await? else {
         return Ok(());
     };
-    link_client(stream, &conn).await?;
+    // This session's cancel identity: the fabricated key never changes for
+    // the client's whole life, but the loop below re-targets it every cycle.
+    let (cancel_session, fabricated) = CancelSession::register(Arc::clone(&cancel.registry));
+    link_client(stream, &conn, fabricated).await?;
     pool.checkin(conn, false).await;
 
     loop {
@@ -297,11 +316,12 @@ async fn run_linked_per_transaction(
         };
 
         info!("client linked to server connection");
+        arm_cancel_target(&cancel_session, &conn);
         let link_timeouts = crate::server::LinkTimeouts {
             timeouts: &config.timeouts,
             metrics: pool.metrics(),
         };
-        match conn
+        let outcome = conn
             .link(
                 stream,
                 mode,
@@ -310,8 +330,10 @@ async fn run_linked_per_transaction(
                 seed,
                 link_timeouts,
             )
-            .await
-        {
+            .await;
+        // Unlink unconditionally rather than duplicating this into every arm below.
+        cancel_session.unlink();
+        match outcome {
             LinkOutcome::Released => {
                 debug!("transaction cycle ended; releasing server connection back to the pool");
                 pool.checkin(conn, config.pool.server_reset_query_always)
@@ -354,6 +376,23 @@ async fn run_linked_per_transaction(
                 return Ok(());
             }
         }
+    }
+}
+
+/// Points `session`'s cancel target at `conn`'s real `BackendKeyData` for
+/// the transaction cycle about to run, or logs a warning if the server
+/// never reported one (cancel support is simply unavailable for that one
+/// cycle — everything else about the link proceeds normally). Split out of
+/// [`run_linked_per_transaction`] to stay under clippy's function-length
+/// lint.
+fn arm_cancel_target(session: &CancelSession, conn: &crate::server::ServerConn) {
+    if let Some(target) = conn.backend_key {
+        session.link(target);
+    } else {
+        warn!(
+            "server connection reported no BackendKeyData; cancel support unavailable for \
+             this transaction cycle"
+        );
     }
 }
 
@@ -592,12 +631,15 @@ async fn validate_and_authenticate(
 }
 
 /// Sends `AuthenticationOk`, replays the checked-out server's recorded
-/// `ParameterStatus` set, fabricates `BackendKeyData`, and sends
-/// `ReadyForQuery(Idle)` — the startup response a client expects, built from
-/// the real server connection now backing this session.
+/// `ParameterStatus` set, sends `fabricated` as this client's
+/// `BackendKeyData` (registered with the cancel registry by the caller —
+/// see [`crate::cancel::CancelSession`]), and sends `ReadyForQuery(Idle)` —
+/// the startup response a client expects, built from the real server
+/// connection now backing this session.
 async fn link_client(
     stream: &mut ClientStream,
     conn: &crate::server::ServerConn,
+    fabricated: BackendKeyData,
 ) -> Result<(), SessionError> {
     stream.write_all(&Authentication::Ok.encode()).await?;
     for (name, value) in &conn.params {
@@ -607,13 +649,6 @@ async fn link_client(
         };
         stream.write_all(&ps.encode()).await?;
     }
-    let mut rng = StdRng::from_os_rng();
-    let fabricated = BackendKeyData {
-        pid: rng.random(),
-        // TODO(cancels): store the (fabricated key -> conn.backend_key) mapping once
-        // cancel broadcast support lands; for now the key is generated but unused.
-        key: rng.random(),
-    };
     stream.write_all(&fabricated.encode()).await?;
     stream
         .write_all(
@@ -984,6 +1019,7 @@ async fn login(
     stream: TcpStream,
     config: &Config,
     tls_acceptor: Option<&TlsAcceptor>,
+    cancel: &Arc<CancelRuntime>,
 ) -> Result<(ClientStream, BytesMut, Decoder, Vec<(String, String)>), SessionError> {
     let mut stream = ClientStream::Plain(stream);
     let mut buf = BytesMut::new();
@@ -1020,11 +1056,35 @@ async fn login(
                 stream.write_all(b"N").await?;
             }
             Sniff::CancelRequest => {
-                // TODO(cancels): parse pid/key and act on it once cancel broadcast
-                // support lands (docs/DESIGN.md § Cancels); for now, just drop.
-                let payload = decoder.decode_untagged(&mut buf)?;
-                if let Some(payload) = payload {
-                    let _parsed = StartupPacket::parse(payload);
+                // A CancelRequest is answered by closing this connection immediately —
+                // per protocol, elef never replies on it — while the actual cancel work
+                // (docs/DESIGN.md § Cancels: local execution, or broadcast forwarding via
+                // ELEF_PEER_DNS) runs detached on a spawned task so it isn't cut short by
+                // that close.
+                if let Some(payload) = decoder.decode_untagged(&mut buf)?
+                    && let Ok(StartupPacket::CancelRequest { pid, key }) =
+                        StartupPacket::parse(payload)
+                {
+                    let runtime = Arc::clone(cancel);
+                    tokio::spawn(async move {
+                        crate::cancel::handle_cancel_request(pid, key, &runtime).await;
+                    });
+                }
+                return Err(SessionError::Closed);
+            }
+            Sniff::ForwardedCancelRequest => {
+                // Elef-internal (docs/DESIGN.md § Cancels): a peer replica broadcasting a
+                // cancel it couldn't satisfy locally. Same fire-and-forget shape as
+                // CancelRequest above, but resolved via handle_forwarded_cancel_request,
+                // which never forwards again.
+                if let Some(payload) = decoder.decode_untagged(&mut buf)?
+                    && let Ok(StartupPacket::ForwardedCancelRequest { pid, key }) =
+                        StartupPacket::parse(payload)
+                {
+                    let runtime = Arc::clone(cancel);
+                    tokio::spawn(async move {
+                        crate::cancel::handle_forwarded_cancel_request(pid, key, &runtime).await;
+                    });
                 }
                 return Err(SessionError::Closed);
             }

@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use elef_core::cancel::{CancelRegistry, CancelRuntime};
 use elef_core::config::Config;
 use elef_core::metrics::Metrics;
 use elef_core::tls::ServerTlsContext;
@@ -62,9 +63,11 @@ pub async fn serve(
     let config = Arc::new(config);
     let metrics = Metrics::new();
     let readiness = Readiness::new();
-    let pool = pool::spawn(&config, Arc::clone(&metrics), server_tls);
+    let pool = pool::spawn(&config, Arc::clone(&metrics), Arc::clone(&server_tls));
     let local_addr = listener.local_addr()?;
     info!(addr = %local_addr, "elef listening");
+
+    let cancel_runtime = build_cancel_runtime(&config, server_tls, local_addr);
 
     let http_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.http.port);
     let http_task = tokio::spawn(http::serve_http(
@@ -124,6 +127,7 @@ pub async fn serve(
                     Arc::clone(&config),
                     pool.clone(),
                     client_tls_acceptor.clone(),
+                    Arc::clone(&cancel_runtime),
                 );
             }
             // Reap finished sessions continuously (not just after shutdown) so the
@@ -158,6 +162,28 @@ pub async fn serve(
     Ok(())
 }
 
+/// Builds the cancel runtime shared by every client session
+/// (`docs/DESIGN.md` § Cancels): the fabricated-key registry, plus
+/// everything a cancel handler needs to dial the backend or forward to a
+/// peer, bundled so a handler spawned detached from the connection that
+/// triggered it can hold this with no lifetime tied to that connection.
+/// Split out of [`serve`] to stay under clippy's function-length lint.
+fn build_cancel_runtime(
+    config: &Config,
+    server_tls: Arc<ServerTlsContext>,
+    local_addr: SocketAddr,
+) -> Arc<CancelRuntime> {
+    Arc::new(CancelRuntime {
+        registry: Arc::new(CancelRegistry::new()),
+        server_cfg: config.server.clone(),
+        server_tls,
+        connect_timeout: config.timeouts.server_connect_timeout,
+        wait_timeout: config.cancel.wait_timeout,
+        peer_dns: config.cancel.peer_dns.clone(),
+        local_addr,
+    })
+}
+
 #[allow(
     clippy::large_futures,
     reason = "session::run's future is large (it holds the relay loop's frame buffers/decoders live); it's the top-level per-connection task future and gets heap-boxed by JoinSet::spawn regardless"
@@ -168,8 +194,9 @@ fn spawn_session(
     config: Arc<Config>,
     pool: pool::PoolHandle,
     tls_acceptor: Option<Arc<TlsAcceptor>>,
+    cancel: Arc<CancelRuntime>,
 ) {
     sessions.spawn(async move {
-        session::run(stream, config, pool, tls_acceptor).await;
+        session::run(stream, config, pool, tls_acceptor, cancel).await;
     });
 }

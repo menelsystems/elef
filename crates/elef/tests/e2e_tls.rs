@@ -409,14 +409,10 @@ async fn start_tls_container(pki: &TestPki) -> testcontainers::ContainerAsync<Pg
         "#!/bin/sh\nset -e\ncp /tmp/server.crt \"$PGDATA/server.crt\"\ncp /tmp/server.key \"$PGDATA/server.key\"\nchmod 600 \"$PGDATA/server.key\"\nchmod 644 \"$PGDATA/server.crt\"\ncat >> \"$PGDATA/postgresql.conf\" <<'EOF'\nssl = on\nssl_cert_file = 'server.crt'\nssl_key_file = 'server.key'\nEOF\n"
             .to_string();
 
-    PgTlsImage::new(
-        pki.leaf_cert.clone(),
-        pki.leaf_key.clone(),
-        setup_script,
-    )
-    .start()
-    .await
-    .expect("failed to start TLS-enabled postgres container (is docker running?)")
+    PgTlsImage::new(pki.leaf_cert.clone(), pki.leaf_key.clone(), setup_script)
+        .start()
+        .await
+        .expect("failed to start TLS-enabled postgres container (is docker running?)")
 }
 
 /// A thin `testcontainers::Image` wrapping the stock `postgres:17-alpine`

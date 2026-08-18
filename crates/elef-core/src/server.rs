@@ -119,8 +119,11 @@ pub struct ServerConn<S = ServerStream> {
     /// leak into a client that never touched that GUC
     /// (`docs/DESIGN.md` § Pool modes — GUC tracking).
     pristine_params: HashMap<String, String>,
-    /// The server's own cancel identity (kept for cancel support, not yet
-    /// wired up).
+    /// The server's own cancel identity — the real `(pid, key)` a
+    /// `CancelRequest` must carry to cancel whatever this connection is
+    /// currently running. `session.rs` records this as the target behind
+    /// a client's fabricated key whenever the client is linked to this
+    /// connection (`docs/DESIGN.md` § Cancels; see `crate::cancel`).
     pub backend_key: Option<BackendKeyData>,
     /// When this connection was dialed — what `server_lifetime` measures
     /// against. Deliberately never reset by anything (not by
@@ -148,15 +151,7 @@ impl ServerConn<ServerStream> {
         connect_timeout: Duration,
         tls: &ServerTlsContext,
     ) -> Result<Self, ServerError> {
-        let tcp = tokio::time::timeout(
-            connect_timeout,
-            TcpStream::connect((cfg.host.as_str(), cfg.port)),
-        )
-        .await
-        .map_err(|_elapsed| ServerError::ConnectTimeout)??;
-        tcp.set_nodelay(true)?;
-
-        let stream = negotiate_tls(tcp, tls, &cfg.host).await?;
+        let stream = dial(cfg, connect_timeout, tls).await?;
 
         let mut conn = ServerConn {
             stream,
@@ -293,7 +288,7 @@ impl ServerConn<ServerStream> {
     /// poisoned-connection path the caller must run before reuse.
     ///
     /// `timeouts` arms and [`LinkTimeouts::metrics`] accounts for the four
-    /// client-facing deadlines this method enforces — see [`DeadlineSet`]
+    /// client-facing deadlines this method enforces — see `DeadlineSet`
     /// for how they're tracked and the struct-level docs on
     /// `ELEF_TRANSACTION_TIMEOUT`/`ELEF_IDLE_TRANSACTION_TIMEOUT`/
     /// `ELEF_QUERY_TIMEOUT` in `docs/DESIGN.md`'s config reference for what
@@ -303,7 +298,7 @@ impl ServerConn<ServerStream> {
     /// [`LinkOutcome::TimedOut`] tells the caller to treat the connection
     /// as unsafe to reuse — a mid-something connection could in principle
     /// be cancelled and rolled back instead of discarded outright, but that
-    /// refinement is left for later (see [`fire_timeout`]'s `TODO`).
+    /// refinement is left for later (see `fire_timeout`'s `TODO`).
     pub async fn link(
         &mut self,
         client: &mut ClientStream,
@@ -869,6 +864,36 @@ fn is_fatal(frame: &Frame) -> bool {
         Ok(fields) => matches!(fields.severity(), Some("FATAL" | "PANIC")),
         Err(_parse_err) => false,
     }
+}
+
+/// Dials `cfg`'s backend (bounded by `connect_timeout`) and negotiates TLS
+/// per `tls.sslmode` — the shared "connect + optional TLS upgrade" step used
+/// both by [`ServerConn::connect`] (full server-edge startup+auth, see
+/// [`ServerConn::startup`]) and by `crate::cancel`'s local cancel execution
+/// (a bare `CancelRequest` speaks no auth at all, but a backend requiring
+/// TLS still expects the same pre-startup `SSLRequest` dance before it, so
+/// duplicating that dance per call site would just be two ways to get it
+/// out of sync).
+///
+/// # Errors
+///
+/// Returns [`ServerError::ConnectTimeout`] if the TCP connect exceeds
+/// `connect_timeout`, or [`ServerError::TlsFailed`] if TLS negotiation
+/// fails or the backend can't/won't speak TLS while `tls.sslmode` requires
+/// it.
+pub(crate) async fn dial(
+    cfg: &ServerConfig,
+    connect_timeout: Duration,
+    tls: &ServerTlsContext,
+) -> Result<ServerStream, ServerError> {
+    let tcp = tokio::time::timeout(
+        connect_timeout,
+        TcpStream::connect((cfg.host.as_str(), cfg.port)),
+    )
+    .await
+    .map_err(|_elapsed| ServerError::ConnectTimeout)??;
+    tcp.set_nodelay(true)?;
+    negotiate_tls(tcp, tls, &cfg.host).await
 }
 
 /// Negotiates TLS with the backend per `tls.sslmode` (`docs/DESIGN.md` §
