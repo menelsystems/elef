@@ -42,6 +42,10 @@ else is framed and relayed.
 
 - Framing: 1-byte tag + i32 length (startup packet: no tag). Incremental decoder over
   `bytes::BytesMut`, no copies for relay-through messages.
+- Payload parsing uses **nom** (user decision, 2026-08-17): the framing layer stays
+  hand-rolled on `bytes` (zero-copy relay), but message-payload grammars are nom
+  combinators over `&[u8]` (complete input — the frame length is always known).
+  Encoders remain hand-rolled on `BufMut`.
 - Fully parsed: StartupMessage (incl. protocol negotiation, `SSLRequest`,
   `GSSENCRequest` → reject politely, `CancelRequest`), auth family
   (AuthenticationOk/MD5Password/SASL/SASLContinue/SASLFinal, SASLInitialResponse…),
