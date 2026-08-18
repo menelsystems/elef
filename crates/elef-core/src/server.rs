@@ -8,12 +8,13 @@
 //! plaintext `ELEF_SERVER_PASSWORD`; there is no stored-secret concept on
 //! this edge (elef must always be able to compute a fresh response).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use elef_proto::backend::{
-    Authentication, BackendKeyData, BackendMessage, TxnStatus, parse_backend, parse_error_response,
+    Authentication, BackendKeyData, BackendMessage, ErrorFields, ParameterStatus, ReadyForQuery,
+    TxnStatus, encode_error_response, parse_backend, parse_error_response,
 };
 use elef_proto::frame::{Decoder, Frame};
 use elef_proto::frontend::{PasswordMessage, Query, SaslInitialResponse, SaslResponse};
@@ -26,7 +27,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, instrument, warn};
 
 use crate::auth::{md5, scram};
-use crate::config::ServerConfig;
+use crate::config::{PoolMode, ServerConfig};
 
 /// Errors dialing or driving a backend postgres connection.
 #[derive(Debug, Error)]
@@ -87,12 +88,24 @@ pub struct ServerConn<S = TcpStream> {
     stream: S,
     read_buf: BytesMut,
     decoder: Decoder,
-    /// GUCs the server reported via `ParameterStatus` during startup.
-    /// Not refreshed while a client is linked in session mode: elef relays
+    /// GUCs the server reported via `ParameterStatus` during startup, kept
+    /// current afterward.
+    ///
+    /// Session mode never refreshes this past startup — it relays
     /// mid-session traffic opaquely, so a client's own `SET` commands are
-    /// not observed here. Full tracking lands with transaction-mode GUC
-    /// replay (`docs/DESIGN.md` § Pool modes, milestone 4).
+    /// not observed here. [`Self::link`] (transaction/statement mode) does
+    /// keep it live: every `ParameterStatus` frame observed while linked
+    /// updates this map, which is what [`Self::replay_guc`] diffs against
+    /// at the next link (`docs/DESIGN.md` § Pool modes).
     pub params: HashMap<String, String>,
+    /// A snapshot of `params` taken right after server-edge startup
+    /// finished — the server's own default GUC values, before any client
+    /// ever customized them. [`Self::replay_guc`] falls back to this for
+    /// any tracked GUC a client hasn't expressed an opinion on, so a value
+    /// a *previous* client set (and is still sitting in `params`) doesn't
+    /// leak into a client that never touched that GUC
+    /// (`docs/DESIGN.md` § Pool modes — GUC tracking).
+    pristine_params: HashMap<String, String>,
     /// The server's own cancel identity (kept for cancel support, not yet
     /// wired up).
     pub backend_key: Option<BackendKeyData>,
@@ -124,9 +137,11 @@ impl ServerConn<TcpStream> {
             read_buf: BytesMut::new(),
             decoder: Decoder::default(),
             params: HashMap::new(),
+            pristine_params: HashMap::new(),
             backend_key: None,
         };
         conn.startup(cfg).await?;
+        conn.pristine_params.clone_from(&conn.params);
         debug!(pid = ?conn.backend_key.map(|k| k.pid), "server connection established");
         Ok(conn)
     }
@@ -196,6 +211,133 @@ impl ServerConn<TcpStream> {
             }
         }
     }
+
+    /// Runs the transaction/statement-mode relay: the client stays linked
+    /// to this server connection only for the current transaction cycle,
+    /// not for the life of the client connection (`docs/DESIGN.md` § Pool
+    /// modes).
+    ///
+    /// `initial_client_bytes` are raw bytes already read from the client
+    /// before this connection was checked out (the frame that triggered the
+    /// checkout, plus anything pipelined right behind it — possibly more
+    /// than one frame's worth, e.g. `Parse`+`Describe`+`Sync` arriving in
+    /// one TCP segment). These seed `client_buf` *unparsed*: the select
+    /// loop's own `read_next_frame` decodes frames out of it exactly like
+    /// frames read live off the socket, before ever touching the socket
+    /// itself. This matters beyond tidiness — the internal
+    /// `reject_named_parse` helper skims forward to the next `Sync` by
+    /// reading from this same buffer-then-
+    /// socket path, so a `Sync` that arrived pre-checkout (already sitting
+    /// in the seed) is found there instead of the caller blocking on a
+    /// socket read that will never come. An earlier version decoded the
+    /// seed into a `Vec<Frame>` up front and fed it through a separate
+    /// pre-loop, which broke exactly that invariant and deadlocked on a
+    /// pipelined named `Parse`.
+    ///
+    /// `tracked` is the full set of GUC names elef tracks (lowercased) —
+    /// used to decide which server `ParameterStatus` frames update
+    /// `client_desired` (see below).
+    ///
+    /// The relay watches every server `ReadyForQuery`:
+    /// - `Idle` is always a release point: forwarded to the client, then
+    ///   [`LinkOutcome::Released`] is returned.
+    /// - `InTransaction`/`Failed` in transaction mode is forwarded and the
+    ///   link stays open (the client's transaction is still in progress).
+    /// - `InTransaction`/`Failed` in statement mode is a violation (more
+    ///   than one statement inside a transaction block); see the internal
+    ///   `reject_multi_statement_txn` helper.
+    ///
+    /// It also watches server `ParameterStatus` frames: every *tracked* GUC
+    /// change while linked unconditionally updates both `self.params` and
+    /// `client_desired` (see `docs/DESIGN.md` § Pool modes — GUC tracking)
+    /// — unconditional, not "only if the client already had an opinion",
+    /// because while linked every byte the server sends is this client's
+    /// own traffic, so the attribution is never ambiguous. This is what
+    /// [`Self::replay_guc`] diffs against at the next link.
+    ///
+    /// Terminate-swallowing and fatal-`ErrorResponse` handling mirror
+    /// [`Self::relay`]; the difference is the mid-transaction distinction
+    /// the internal `client_gone_outcome` helper makes for the
+    /// poisoned-connection path the caller must run before reuse.
+    pub async fn link(
+        &mut self,
+        client: &mut TcpStream,
+        mode: PoolMode,
+        client_desired: &mut HashMap<String, String>,
+        tracked: &HashSet<String>,
+        initial_client_bytes: BytesMut,
+    ) -> LinkOutcome {
+        if !self.read_buf.is_empty() {
+            if let Err(err) = client.write_all(&self.read_buf).await {
+                return LinkOutcome::Io(err);
+            }
+            self.read_buf.clear();
+        }
+
+        let (mut client_r, mut client_w) = client.split();
+        let (mut server_r, mut server_w) = self.stream.split();
+        let mut client_buf = initial_client_bytes;
+        let client_decoder = Decoder::default();
+        let mut server_buf = BytesMut::new();
+        let server_decoder = Decoder::default();
+        let mut last_status = TxnStatus::Idle;
+
+        loop {
+            tokio::select! {
+                result = read_next_frame(&mut client_r, &mut client_buf, &client_decoder) => {
+                    match result {
+                        Ok(Some(frame)) => {
+                            match handle_client_frame(
+                                frame,
+                                &mut client_r,
+                                &mut client_buf,
+                                &client_decoder,
+                                &mut client_w,
+                                &mut server_w,
+                                last_status,
+                            )
+                            .await
+                            {
+                                Ok(ClientFrameOutcome::Continue) => {}
+                                Ok(ClientFrameOutcome::Terminate) => return client_gone_outcome(last_status),
+                                Err(err) => return LinkOutcome::Io(err),
+                            }
+                        }
+                        Ok(None) => return client_gone_outcome(last_status),
+                        Err(err) => return LinkOutcome::Io(err),
+                    }
+                }
+                result = read_next_frame(&mut server_r, &mut server_buf, &server_decoder) => {
+                    match result {
+                        Ok(Some(frame)) => {
+                            match handle_server_frame(
+                                frame,
+                                mode,
+                                &mut self.params,
+                                client_desired,
+                                tracked,
+                                &mut client_w,
+                                &mut server_r,
+                                &mut server_w,
+                                &mut server_buf,
+                                &server_decoder,
+                                &mut last_status,
+                            )
+                            .await
+                            {
+                                Ok(ServerFrameOutcome::Continue) => {}
+                                Ok(ServerFrameOutcome::Released) => return LinkOutcome::Released,
+                                Ok(ServerFrameOutcome::ServerGone) => return LinkOutcome::ServerGone,
+                                Err(err) => return LinkOutcome::Io(err),
+                            }
+                        }
+                        Ok(None) => return LinkOutcome::ServerGone,
+                        Err(err) => return LinkOutcome::Io(err),
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// How a session-mode relay ended.
@@ -215,11 +357,314 @@ pub enum RelayOutcome {
     Io(std::io::Error),
 }
 
+/// How a transaction/statement-mode [`ServerConn::link`] ended.
+#[derive(Debug)]
+pub enum LinkOutcome {
+    /// The server reported `ReadyForQuery(Idle)` — the client's transaction
+    /// cycle (whether a single autocommit statement or an explicit
+    /// `BEGIN`..`COMMIT`/`ROLLBACK`) is over. The connection is clean and
+    /// should be checked back into the pool (`dirty` only if
+    /// `server_reset_query_always` is set).
+    Released,
+    /// The client sent `Terminate` (or closed the socket) while the server
+    /// was last known `Idle` — nothing was left open. Safe to check back in
+    /// exactly like [`Self::Released`].
+    ClientGoneIdle,
+    /// The client vanished (`Terminate` or closed socket) while the server
+    /// was last known `InTransaction`/`Failed` — the connection is
+    /// poisoned by a half-finished transaction and must be rolled back
+    /// (see [`ServerConn::rollback`]) before reuse, or closed if the
+    /// rollback itself fails.
+    ClientGoneMidTxn,
+    /// The server ended the connection (EOF or a `FATAL`/`PANIC`
+    /// `ErrorResponse`) — not safe to reuse.
+    ServerGone,
+    /// An I/O error on either side. Treated the same as [`Self::ServerGone`].
+    Io(std::io::Error),
+}
+
+/// Whether a client `Terminate` (or socket close) ended a
+/// [`ServerConn::link`] cleanly or mid-transaction, based on the last
+/// `ReadyForQuery` status observed on this link.
+fn client_gone_outcome(last_status: TxnStatus) -> LinkOutcome {
+    if matches!(last_status, TxnStatus::Idle) {
+        LinkOutcome::ClientGoneIdle
+    } else {
+        LinkOutcome::ClientGoneMidTxn
+    }
+}
+
+/// Whether a `Parse` frame names a real (non-empty) prepared statement.
+/// Transaction/statement mode rejects these (`docs/DESIGN.md` §
+/// Prepared statements — milestone 7 lands real support); the unnamed
+/// statement (empty name) is self-contained within one sync cycle and
+/// flows through untouched. Checked with a cheap byte peek — a `Parse`
+/// payload always starts with the name's C-string, so a non-empty name
+/// means the very first byte isn't the NUL terminator — rather than a full
+/// [`elef_proto::frontend::Parse::parse`], since that's all this decision
+/// needs.
+pub(crate) fn is_named_parse(frame: &Frame) -> bool {
+    frame.tag == b'P' && frame.payload.first().is_some_and(|&b| b != 0)
+}
+
+/// How [`handle_client_frame`] disposed of one client frame.
+enum ClientFrameOutcome {
+    /// Forwarded to the server, or a rejected named `Parse` was fully
+    /// handled in place (client already got its `ErrorResponse`); either
+    /// way the link stays open.
+    Continue,
+    /// The client sent `Terminate` — the caller should end the link.
+    Terminate,
+}
+
+/// Applies one client-sent frame during a [`ServerConn::link`]: swallows
+/// `Terminate` (reported back to the caller instead), intercepts a named
+/// `Parse` via [`reject_named_parse`], and forwards everything else to the
+/// server as-is.
+async fn handle_client_frame<CR, CW, SW>(
+    frame: Frame,
+    client_r: &mut CR,
+    client_buf: &mut BytesMut,
+    client_decoder: &Decoder,
+    client_w: &mut CW,
+    server_w: &mut SW,
+    current_status: TxnStatus,
+) -> std::io::Result<ClientFrameOutcome>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    SW: AsyncWrite + Unpin,
+{
+    if frame.tag == b'X' {
+        return Ok(ClientFrameOutcome::Terminate);
+    }
+    if is_named_parse(&frame) {
+        reject_named_parse(
+            client_r,
+            client_buf,
+            client_decoder,
+            client_w,
+            current_status,
+        )
+        .await?;
+        return Ok(ClientFrameOutcome::Continue);
+    }
+    write_frame(server_w, &frame).await?;
+    Ok(ClientFrameOutcome::Continue)
+}
+
+/// How [`handle_server_frame`] disposed of one server frame.
+enum ServerFrameOutcome {
+    /// Forwarded to the client; the link stays open.
+    Continue,
+    /// A `ReadyForQuery(Idle)` release point (forwarded), or a
+    /// statement-mode rejection that already sent its own `ErrorResponse` +
+    /// `ReadyForQuery(Idle)` in place of forwarding the offending frame —
+    /// either way the transaction cycle is over.
+    Released,
+    /// A `FATAL`/`PANIC` `ErrorResponse` (forwarded) or clean EOF — the
+    /// connection is not safe to reuse.
+    ServerGone,
+}
+
+/// Applies one server-sent frame during a [`ServerConn::link`]: tracks
+/// `ParameterStatus` into `params`/`client_desired`, applies the
+/// `ReadyForQuery` release rule (forwarding `Idle`, forwarding
+/// `InTransaction`/`Failed` in transaction mode, or rejecting it in
+/// statement mode via [`reject_multi_statement_txn`]), and forwards
+/// everything else — watching for a fatal `ErrorResponse` exactly like
+/// [`ServerConn::relay`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is a distinct piece of link() state (client/server halves, buffers, GUC maps, status) that a struct would only rename, not reduce — see the call site in ServerConn::link"
+)]
+async fn handle_server_frame<CW, SR, SW>(
+    frame: Frame,
+    mode: PoolMode,
+    params: &mut HashMap<String, String>,
+    client_desired: &mut HashMap<String, String>,
+    tracked: &HashSet<String>,
+    client_w: &mut CW,
+    server_r: &mut SR,
+    server_w: &mut SW,
+    server_buf: &mut BytesMut,
+    server_decoder: &Decoder,
+    last_status: &mut TxnStatus,
+) -> std::io::Result<ServerFrameOutcome>
+where
+    CW: AsyncWrite + Unpin,
+    SR: AsyncRead + Unpin,
+    SW: AsyncWrite + Unpin,
+{
+    match frame.tag {
+        b'S' => {
+            if let Ok(ps) = ParameterStatus::parse(frame.payload.clone()) {
+                let key = ps.name.to_ascii_lowercase();
+                // Unconditional, not "only if the client already had an opinion": while
+                // linked, every byte the server sends is this client's own traffic, so
+                // a tracked GUC change is always attributable to it — see the doc on
+                // ServerConn::link for the leak this fixes.
+                if tracked.contains(&key) {
+                    client_desired.insert(key, ps.value.clone());
+                }
+                params.insert(ps.name.clone(), ps.value.clone());
+            }
+            write_frame(client_w, &frame).await?;
+            Ok(ServerFrameOutcome::Continue)
+        }
+        b'Z' => {
+            let status = ReadyForQuery::parse(frame.payload.clone())
+                .map_or(TxnStatus::Idle, |rfq| rfq.status);
+            *last_status = status;
+            match status {
+                TxnStatus::Idle => {
+                    write_frame(client_w, &frame).await?;
+                    Ok(ServerFrameOutcome::Released)
+                }
+                TxnStatus::InTransaction | TxnStatus::Failed if mode == PoolMode::Statement => {
+                    reject_multi_statement_txn(
+                        client_w,
+                        server_r,
+                        server_w,
+                        server_buf,
+                        server_decoder,
+                    )
+                    .await?;
+                    Ok(ServerFrameOutcome::Released)
+                }
+                TxnStatus::InTransaction | TxnStatus::Failed => {
+                    write_frame(client_w, &frame).await?;
+                    Ok(ServerFrameOutcome::Continue)
+                }
+            }
+        }
+        _ => {
+            let fatal = frame.tag == b'E' && is_fatal(&frame);
+            write_frame(client_w, &frame).await?;
+            Ok(if fatal {
+                ServerFrameOutcome::ServerGone
+            } else {
+                ServerFrameOutcome::Continue
+            })
+        }
+    }
+}
+
+/// Handles a protocol-level named `Parse` in transaction/statement mode:
+/// swallows client frames (without forwarding them to the server — no
+/// server-side state exists for the rejected statement) up through the
+/// `Sync` that ends this extended-protocol cycle, then reports a clean
+/// `ErrorResponse` (`0A000`) followed by the `ReadyForQuery` the client is
+/// owed to resume sending commands, using `current_status` since nothing
+/// was sent to the server and its transaction state is therefore
+/// unchanged.
+async fn reject_named_parse<CR, CW>(
+    client_r: &mut CR,
+    client_buf: &mut BytesMut,
+    client_decoder: &Decoder,
+    client_w: &mut CW,
+    current_status: TxnStatus,
+) -> std::io::Result<()>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+{
+    loop {
+        match read_next_frame(client_r, client_buf, client_decoder).await? {
+            Some(frame) if frame.tag == b'S' => break,
+            Some(_frame) => {}
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "client closed the connection while elef was rejecting a named Parse",
+                ));
+            }
+        }
+    }
+    let fields = ErrorFields::minimal(
+        "ERROR",
+        "0A000",
+        "prepared statements are not yet supported in transaction pooling mode",
+    );
+    client_w.write_all(&encode_error_response(&fields)).await?;
+    client_w
+        .write_all(
+            &ReadyForQuery {
+                status: current_status,
+            }
+            .encode(),
+        )
+        .await
+}
+
+/// Handles a statement-mode release point where the server reports
+/// `InTransaction`/`Failed` instead of `Idle` (i.e. the client tried to
+/// keep a transaction open across more than one statement — detected
+/// lazily via the resulting status rather than by parsing `BEGIN` out of
+/// `Query` text, which matches the release-rule framing `docs/DESIGN.md` §
+/// Pool modes already uses for the `Idle` case): the offending
+/// `ReadyForQuery` is swallowed rather than forwarded, the server is rolled
+/// back to a clean `Idle` state, and the client gets a clean `ErrorResponse`
+/// followed by the `ReadyForQuery` it's owed.
+async fn reject_multi_statement_txn<CW, SR, SW>(
+    client_w: &mut CW,
+    server_r: &mut SR,
+    server_w: &mut SW,
+    server_buf: &mut BytesMut,
+    server_decoder: &Decoder,
+) -> std::io::Result<()>
+where
+    CW: AsyncWrite + Unpin,
+    SR: AsyncRead + Unpin,
+    SW: AsyncWrite + Unpin,
+{
+    let fields = ErrorFields::minimal(
+        "ERROR",
+        "0A000",
+        "transaction blocks are not allowed in statement pooling mode",
+    );
+    client_w.write_all(&encode_error_response(&fields)).await?;
+
+    let rollback = Query {
+        sql: "ROLLBACK".to_string(),
+    };
+    server_w.write_all(&rollback.encode()).await?;
+    loop {
+        match read_next_frame(server_r, server_buf, server_decoder).await? {
+            Some(frame) if frame.tag == b'Z' => break,
+            Some(_frame) => {}
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "postgres server closed the connection during a forced statement-mode rollback",
+                ));
+            }
+        }
+    }
+
+    client_w
+        .write_all(
+            &ReadyForQuery {
+                status: TxnStatus::Idle,
+            }
+            .encode(),
+        )
+        .await
+}
+
 fn is_fatal(frame: &Frame) -> bool {
     match parse_error_response(frame.payload.clone()) {
         Ok(fields) => matches!(fields.severity(), Some("FATAL" | "PANIC")),
         Err(_parse_err) => false,
     }
+}
+
+/// Case-insensitive lookup into a GUC map keyed by whatever casing postgres
+/// (or a client startup parameter) happened to use — see [`ServerConn::replay_guc`].
+fn lookup_ci<'a>(map: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
 async fn read_next_frame<R: AsyncRead + Unpin>(
@@ -440,6 +885,131 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerConn<S> {
                 BackendMessage::ErrorResponse(fields) => {
                     return Err(ServerError::Rejected {
                         message: fields.message().unwrap_or("reset query failed").to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Diffs every *tracked* GUC (`tracked`, lowercased names) against this
+    /// connection's currently known value and, if anything differs, issues
+    /// a single simple-protocol batch of `SET name = 'value';` statements
+    /// and drains to `ReadyForQuery`. A no-op if nothing differs.
+    ///
+    /// Each tracked GUC's target value is `desired`'s entry for it if the
+    /// linking client has ever expressed one (via a startup parameter or a
+    /// `SET` observed while previously linked — see [`Self::link`]), or
+    /// this connection's `pristine_params` snapshot otherwise. That
+    /// fallback is what makes this safe to call for a client that never
+    /// touched a given GUC at all: without it, a *previous* client's `SET`
+    /// would still be sitting in `self.params` and would look
+    /// indistinguishable from "the server's own value" to a diff that only
+    /// checked `desired`'s sparse keys (`docs/DESIGN.md` § Pool modes — GUC
+    /// tracking).
+    ///
+    /// Comparison is case-insensitive — postgres itself reports some
+    /// tracked GUCs with non-lowercase names in `ParameterStatus` (e.g.
+    /// `DateStyle`, `TimeZone`), while `tracked`/`desired`'s keys are always
+    /// lowercased by the caller. `name`s only ever come from the tracked
+    /// GUC set (accepted startup parameters or real server
+    /// `ParameterStatus` names), so interpolating them directly into the
+    /// `SET` text carries no injection risk; `value`s are escaped by
+    /// doubling embedded single quotes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Rejected`] if the server reports an error or
+    /// the replay leaves the connection mid-transaction — the caller should
+    /// treat this the same as a lost connection rather than link the
+    /// client to it.
+    pub async fn replay_guc(
+        &mut self,
+        desired: &HashMap<String, String>,
+        tracked: &HashSet<String>,
+    ) -> Result<(), ServerError> {
+        use std::fmt::Write as _;
+
+        let mut sql = String::new();
+        for name in tracked {
+            let Some(target) = desired
+                .get(name)
+                .map(String::as_str)
+                .or_else(|| lookup_ci(&self.pristine_params, name))
+            else {
+                // No opinion from the client, and no pristine baseline either (the
+                // server never reported this GUC at all, e.g. it isn't one postgres
+                // sends ParameterStatus for) — nothing to reset it to, skip.
+                continue;
+            };
+            if lookup_ci(&self.params, name) != Some(target) {
+                let escaped = target.replace('\'', "''");
+                let _ignored = write!(sql, "SET {name} = '{escaped}';");
+            }
+        }
+        if sql.is_empty() {
+            return Ok(());
+        }
+
+        let query = Query { sql };
+        self.write_bytes(&query.encode()).await?;
+        loop {
+            let frame = self.read_frame().await?;
+            match parse_backend(frame)? {
+                BackendMessage::ReadyForQuery(rfq) => {
+                    if rfq.status != TxnStatus::Idle {
+                        return Err(ServerError::Rejected {
+                            message: "GUC replay left the connection mid-transaction".to_string(),
+                        });
+                    }
+                    return Ok(());
+                }
+                BackendMessage::ErrorResponse(fields) => {
+                    return Err(ServerError::Rejected {
+                        message: fields.message().unwrap_or("GUC replay failed").to_string(),
+                    });
+                }
+                BackendMessage::ParameterStatus(ps) => {
+                    self.params.insert(ps.name, ps.value);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Rolls a connection back via a plain `ROLLBACK`, draining to
+    /// `ReadyForQuery`. Used to clean up a connection abandoned
+    /// mid-transaction (`docs/DESIGN.md` § Pool modes: a client that
+    /// vanishes with the server `InTransaction`/`Failed` poisons the
+    /// connection — it must be rolled back, or closed if the rollback
+    /// itself fails, never reused as-is). `ROLLBACK` is safe to send even
+    /// if the server turns out not to be mid-transaction (postgres just
+    /// reports a notice and stays idle).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Rejected`] if the server reports an error or
+    /// still isn't `Idle` afterward — the caller should close the
+    /// connection rather than return it to the pool.
+    pub async fn rollback(&mut self) -> Result<(), ServerError> {
+        let query = Query {
+            sql: "ROLLBACK".to_string(),
+        };
+        self.write_bytes(&query.encode()).await?;
+        loop {
+            let frame = self.read_frame().await?;
+            match parse_backend(frame)? {
+                BackendMessage::ReadyForQuery(rfq) => {
+                    if rfq.status != TxnStatus::Idle {
+                        return Err(ServerError::Rejected {
+                            message: "ROLLBACK left the connection mid-transaction".to_string(),
+                        });
+                    }
+                    return Ok(());
+                }
+                BackendMessage::ErrorResponse(fields) => {
+                    return Err(ServerError::Rejected {
+                        message: fields.message().unwrap_or("rollback failed").to_string(),
                     });
                 }
                 _ => {}

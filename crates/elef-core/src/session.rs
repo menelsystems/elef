@@ -4,7 +4,7 @@
 //! See `docs/DESIGN.md` § Architecture ("Per-client task") and § Pool modes
 //! ("session").
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -26,8 +26,9 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
 
 use crate::auth::{md5, scram};
-use crate::config::{AuthType, Config, StoredSecret};
+use crate::config::{AuthType, Config, PoolMode, StoredSecret};
 use crate::pool::PoolHandle;
+use crate::server::{LinkOutcome, ServerConn};
 
 /// Errors that can end a client session before it reaches the relay phase.
 #[derive(Debug, Error)]
@@ -100,6 +101,31 @@ async fn run_inner(
         return Ok(());
     }
 
+    match config.pool.mode {
+        PoolMode::Session => run_session_mode(stream, pool, buf).await,
+        PoolMode::Transaction | PoolMode::Statement => {
+            run_linked_per_transaction(&mut stream, config, pool, buf, &params).await
+        }
+    }
+}
+
+/// Session mode: one server connection checked out for the client
+/// connection's entire lifetime, released only on disconnect
+/// (`docs/DESIGN.md` § Pool modes — "session"). The degenerate case of
+/// [`run_linked_per_transaction`]'s release rule (release on client
+/// disconnect rather than on `ReadyForQuery(Idle)`), kept as its own
+/// simpler path rather than folded in: session mode never needs GUC replay,
+/// the idle-between-transactions wait, or any of the release-point
+/// bookkeeping the transaction/statement path carries.
+#[allow(
+    clippy::large_futures,
+    reason = "awaited exactly once per connection from run_inner(), already the top-level spawned task future — see the identical reasoning on run_inner"
+)]
+async fn run_session_mode(
+    mut stream: TcpStream,
+    pool: &PoolHandle,
+    mut buf: BytesMut,
+) -> Result<(), SessionError> {
     let mut conn = match pool.checkout().await {
         Ok(conn) => conn,
         Err(err) => {
@@ -130,6 +156,262 @@ async fn run_inner(
         }
     }
     Ok(())
+}
+
+/// The full set of GUC names elef tracks per client and replays at link
+/// time (`ALWAYS_TRACKED_PARAMETERS` plus `ELEF_TRACK_EXTRA_PARAMETERS` —
+/// see `docs/DESIGN.md` § Pool modes), lowercased so it can be compared
+/// case-insensitively against whatever casing postgres or a client startup
+/// parameter happened to use. `ELEF_IGNORE_STARTUP_PARAMETERS` deliberately
+/// isn't included: those are accepted at startup but never tracked or
+/// replayed.
+fn tracked_param_names(config: &Config) -> HashSet<String> {
+    crate::config::ALWAYS_TRACKED_PARAMETERS
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .chain(
+            config
+                .pool
+                .track_extra_parameters
+                .iter()
+                .map(|p| p.to_ascii_lowercase()),
+        )
+        .collect()
+}
+
+/// Seeds a client's desired-GUC map from its accepted startup parameters,
+/// keeping only the tracked ones and lowercasing their names so lookups
+/// stay consistent with the casing [`crate::server::ServerConn::replay_guc`]
+/// and the link loop use. Deliberately sparse — a GUC the client never
+/// mentioned simply has no entry here; [`crate::server::ServerConn::replay_guc`]
+/// falls back to the server's pristine value for those, rather than this
+/// function needing to know every tracked GUC's default up front.
+fn seed_desired_guc(
+    tracked: &HashSet<String>,
+    params: &[(String, String)],
+) -> HashMap<String, String> {
+    params
+        .iter()
+        .filter_map(|(name, value)| {
+            let key = name.to_ascii_lowercase();
+            tracked.contains(&key).then(|| (key, value.clone()))
+        })
+        .collect()
+}
+
+/// Transaction/statement mode: the client is checked out a server
+/// connection only for the current transaction cycle, not for the life of
+/// the client connection (`docs/DESIGN.md` § Pool modes). Between cycles
+/// the client is unlinked — elef waits on the client socket alone — and the
+/// first complete frame of the next cycle triggers a fresh checkout, a GUC
+/// replay (see [`crate::server::ServerConn::replay_guc`]), and a
+/// [`crate::server::ServerConn::link`] that runs until the next release
+/// point.
+#[allow(
+    clippy::large_futures,
+    reason = "awaited exactly once per connection from run_inner(), already the top-level spawned task future — see the identical reasoning on run_inner"
+)]
+async fn run_linked_per_transaction(
+    stream: &mut TcpStream,
+    config: &Config,
+    pool: &PoolHandle,
+    mut buf: BytesMut,
+    params: &[(String, String)],
+) -> Result<(), SessionError> {
+    let mode = config.pool.mode;
+    let decoder = Decoder::default();
+    let tracked = tracked_param_names(config);
+    let mut desired_guc = seed_desired_guc(&tracked, params);
+
+    // Session mode's checkout stays linked for the whole connection, so sending the
+    // client its startup-completion response (AuthenticationOk/ParameterStatus dump/
+    // BackendKeyData/ReadyForQuery) via link_client() falls out of that one checkout.
+    // Transaction/statement mode has no server linked yet at this point — the client
+    // is still waiting on *some* response to finish its own connect() — so a real
+    // (if brief) checkout is needed just to answer that, immediately released since
+    // nothing was sent to it. Without this the client's connect() blocks forever.
+    // Buffer into `buf`, not a throwaway: a client is allowed to pipeline its first
+    // commands without waiting for ReadyForQuery, and those bytes must survive into
+    // the idle-wait loop below.
+    let Some(conn) = checkout_with_buffering(stream, &mut buf, pool).await? else {
+        return Ok(());
+    };
+    link_client(stream, &conn).await?;
+    pool.checkin(conn, false).await;
+
+    loop {
+        let first = match wait_for_client_frame(stream, &mut buf, &decoder).await? {
+            IdleWait::Closed | IdleWait::Terminate => return Ok(()),
+            IdleWait::Frame(frame) => frame,
+        };
+        // Seed the link's client buffer with raw bytes, not decoded frames: `first`
+        // re-encoded back to its exact wire form, followed by whatever else already
+        // sits in `buf` still undecoded (more than one frame can arrive pipelined in
+        // the same TCP segment — e.g. tokio-postgres's `.prepare()` sends
+        // Parse+Describe+Sync together). `link()` decodes this seed through the exact
+        // same buffer-then-socket path used for frames read live, so a `Sync` that
+        // arrived pre-checkout is found there instead of the caller blocking on a
+        // socket read that will never come; see the doc on `ServerConn::link` for the
+        // deadlock this replaced.
+        let mut seed = BytesMut::new();
+        first.encode_to(&mut seed);
+        seed.unsplit(buf.split());
+
+        let Some(mut conn) = checkout_with_buffering(stream, &mut seed, pool).await? else {
+            // Either the pool reported an error (already written to the client) or
+            // the client vanished while we were waiting on the checkout (nothing left
+            // to report); either way there's no transaction cycle to run.
+            return Ok(());
+        };
+
+        if let Err(err) = conn.replay_guc(&desired_guc, &tracked).await {
+            warn!(error = %err, "GUC replay failed; discarding pooled connection");
+            pool.conn_lost().await;
+            write_error(
+                stream,
+                "FATAL",
+                "08006",
+                "failed to prepare the pooled connection for this client",
+            )
+            .await?;
+            return Ok(());
+        }
+
+        info!("client linked to server connection");
+        match conn
+            .link(stream, mode, &mut desired_guc, &tracked, seed)
+            .await
+        {
+            LinkOutcome::Released => {
+                debug!("transaction cycle ended; releasing server connection back to the pool");
+                pool.checkin(conn, config.pool.server_reset_query_always)
+                    .await;
+            }
+            LinkOutcome::ClientGoneIdle => {
+                pool.checkin(conn, config.pool.server_reset_query_always)
+                    .await;
+                return Ok(());
+            }
+            LinkOutcome::ClientGoneMidTxn => {
+                match conn.rollback().await {
+                    Ok(()) => {
+                        pool.checkin(conn, config.pool.server_reset_query_always)
+                            .await;
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "failed to roll back a connection abandoned mid-transaction; discarding it"
+                        );
+                        pool.conn_lost().await;
+                    }
+                }
+                return Ok(());
+            }
+            LinkOutcome::ServerGone => {
+                debug!("server ended the connection; not returning it to the pool");
+                pool.conn_lost().await;
+                return Ok(());
+            }
+            LinkOutcome::Io(err) => {
+                warn!(error = %err, "link io error; not returning the connection to the pool");
+                pool.conn_lost().await;
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// The result of waiting for the next client frame while unlinked
+/// (transaction/statement mode, between transaction cycles).
+enum IdleWait {
+    /// A complete frame arrived.
+    Frame(Frame),
+    /// The client sent `Terminate` while unlinked — nothing to check in.
+    Terminate,
+    /// The client closed the socket while unlinked.
+    Closed,
+}
+
+/// Reads (draining `buf` first, then the socket) until one complete frame
+/// is available, or the client sends `Terminate`, or the connection closes.
+async fn wait_for_client_frame(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    decoder: &Decoder,
+) -> Result<IdleWait, SessionError> {
+    loop {
+        if let Some(frame) = decoder.decode(buf)? {
+            return Ok(if frame.tag == b'X' {
+                IdleWait::Terminate
+            } else {
+                IdleWait::Frame(frame)
+            });
+        }
+        let mut chunk = [0u8; 4096];
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(IdleWait::Closed);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Waits for `pool.checkout()` to resolve, meanwhile opportunistically
+/// reading whatever further bytes the client sends into `seed` (bounded by
+/// the decoder's own max-message-length checks once `link()` parses it —
+/// see `docs/DESIGN.md` § Pool modes point on buffering frames that outrun
+/// the checkout) so they can be forwarded in one batch once linked.
+/// Deliberately raw bytes rather than decoded frames — see the doc on
+/// `ServerConn::link`.
+///
+/// Returns `Ok(Some(conn))` on a normal checkout. Returns `Ok(None)` after
+/// already handling the two ways this can end without a client to hand a
+/// connection to: a [`crate::pool::PoolError`] (reported to the client via
+/// `ErrorResponse`), or the client disconnecting mid-wait (the eventual
+/// connection, if any, is checked straight back in unused rather than
+/// leaking the pool slot).
+async fn checkout_with_buffering(
+    stream: &mut TcpStream,
+    seed: &mut BytesMut,
+    pool: &PoolHandle,
+) -> Result<Option<ServerConn>, SessionError> {
+    enum Progress {
+        Checkout(Result<ServerConn, crate::pool::PoolError>),
+        ClientGone,
+    }
+
+    let checkout_fut = pool.checkout();
+    tokio::pin!(checkout_fut);
+    let progress = loop {
+        tokio::select! {
+            result = &mut checkout_fut => break Progress::Checkout(result),
+            read_result = read_more(stream, seed) => {
+                match read_result {
+                    Ok(()) => {}
+                    Err(_closed) => break Progress::ClientGone,
+                }
+            }
+        }
+    };
+
+    match progress {
+        Progress::Checkout(Ok(conn)) => Ok(Some(conn)),
+        Progress::Checkout(Err(err)) => {
+            let message = format!("could not obtain a server connection: {err}");
+            write_error(stream, "FATAL", "53300", &message).await?;
+            Ok(None)
+        }
+        Progress::ClientGone => {
+            // The connection this checkout was queued for might still land after the
+            // client is already gone; wait for it so the pool slot isn't leaked, and
+            // just hand it straight back unused (nothing was ever sent to it).
+            if let Ok(conn) = checkout_fut.await {
+                pool.checkin(conn, false).await;
+            }
+            Ok(None)
+        }
+    }
 }
 
 /// Validates the requested `database`/`user`/startup parameters against
